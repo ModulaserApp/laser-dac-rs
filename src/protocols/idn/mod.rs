@@ -211,9 +211,9 @@ impl ServerScanner {
             let mut received_any = false;
 
             // Poll each per-interface endpoint
-            for i in 0..self.endpoints.len() {
+            for endpoint in &self.endpoints {
                 let mut buf = [0u8; 1500];
-                match self.endpoints[i].socket.recv_from(&mut buf) {
+                match endpoint.socket.recv_from(&mut buf) {
                     Ok((len, src_addr)) => {
                         if let Some((response, src_addr)) =
                             Self::process_scan_response(&buf[..len], &src_addr)
