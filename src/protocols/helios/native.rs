@@ -31,7 +31,9 @@ const ENDPOINT_INT_IN: u8 = 0x83;
 const INIT_SETTLE: Duration = Duration::from_millis(100);
 const INIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(5);
 const INIT_INTERRUPT_TIMEOUT: Duration = Duration::from_millis(32);
-const INIT_FW_OUT_ATTEMPTS: usize = 2;
+// 3 OUT attempts (rather than 2) guarantees toggle resync on both OUT and IN
+// even if a firmware variant declines `clear_halt` on an un-halted endpoint.
+const INIT_FW_OUT_ATTEMPTS: usize = 3;
 const INIT_FW_IN_ATTEMPTS: usize = 3;
 
 // Interrupt control bytes
@@ -150,6 +152,51 @@ impl<H: UsbEndpoints> HeliosComm<H> {
         Err(HeliosDacError::UsbError(
             last_err.unwrap_or(rusb::Error::Timeout),
         ))
+    }
+
+    /// Reset USB endpoint DATA0/DATA1 toggles after `set_alternate_setting`.
+    ///
+    /// Helios PRO firmware does not reset endpoint toggles on `SET_INTERFACE`,
+    /// while macOS XHCI resets the host side to DATA0. Any odd transfer count
+    /// (such as a single `CONTROL_GET_NAME` probe during discovery) leaves the
+    /// device on DATA1 so the next open or name probe drops packets until
+    /// resynced. `CLEAR_FEATURE(ENDPOINT_HALT)` resets both host and device
+    /// toggles to DATA0. Best-effort so firmware that declines `clear_halt` on
+    /// an un-halted pipe still proceeds to the probe.
+    fn reset_endpoint_toggles(&self, endpoints: &[u8]) {
+        for &endpoint in endpoints {
+            if let Err(e) = self.handle.clear_halt(endpoint) {
+                log::debug!("helios: clear_halt(0x{endpoint:02x}) during init failed: {e:?}");
+            }
+        }
+    }
+
+    /// Run the post-`set_alternate_setting` session handshake used by
+    /// [`HeliosDac::open`]: resync all endpoint toggles, settle, drain stale IN
+    /// packets, probe firmware version, and send our SDK version.
+    fn init_session(&mut self, settle: Duration) -> Result<()> {
+        self.reset_endpoint_toggles(&[ENDPOINT_BULK_OUT, ENDPOINT_INT_OUT, ENDPOINT_INT_IN]);
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
+        self.drain_stale_responses();
+
+        let fw = self.probe_firmware_version()?;
+        self.firmware_version = Some(fw);
+        log::debug!("helios: connected, firmware version {fw}");
+        self.send_sdk_version()
+    }
+
+    /// Run the post-`set_alternate_setting` name probe used by
+    /// [`HeliosDac::read_name`]: resync interrupt toggles, settle, drain stale
+    /// IN packets, then query `CONTROL_GET_NAME`.
+    fn probe_name(&self, settle: Duration) -> Result<String> {
+        self.reset_endpoint_toggles(&[ENDPOINT_INT_OUT, ENDPOINT_INT_IN]);
+        if !settle.is_zero() {
+            std::thread::sleep(settle);
+        }
+        self.drain_stale_responses();
+        self.name()
     }
 
     /// Drain any stale interrupt-IN responses so the next request/response pair
@@ -357,20 +404,11 @@ impl HeliosDac {
                 handle.claim_interface(0)?;
                 handle.set_alternate_setting(0, 1)?;
 
-                std::thread::sleep(INIT_SETTLE);
-
                 let mut comm: HeliosComm<Box<dyn UsbEndpoints + Send>> = HeliosComm {
                     handle: Box::new(handle),
                     firmware_version: None,
                 };
-
-                // Drain any lingering IN packets from a previous session.
-                comm.drain_stale_responses();
-
-                let fw = comm.probe_firmware_version()?;
-                comm.firmware_version = Some(fw);
-                log::debug!("helios: connected, firmware version {fw}");
-                comm.send_sdk_version()?;
+                comm.init_session(INIT_SETTLE)?;
 
                 Ok(HeliosDac::Open {
                     device: Some(device),
@@ -428,7 +466,6 @@ impl HeliosDac {
         let handle = device.open()?;
         handle.claim_interface(0)?;
         handle.set_alternate_setting(0, 1)?;
-        std::thread::sleep(INIT_SETTLE);
 
         // Route through a temporary comm so the existing `name()` control flow
         // is reused. Dropped at end of scope, closing the handle normally.
@@ -436,11 +473,7 @@ impl HeliosDac {
             handle,
             firmware_version: None,
         };
-
-        // Drain any lingering IN packets before issuing the name request.
-        comm.drain_stale_responses();
-
-        comm.name()
+        comm.probe_name(INIT_SETTLE)
     }
 
     /// The firmware version probed during [`HeliosDac::open`], if the device is
@@ -1013,6 +1046,226 @@ mod tests {
             fake.inner.lock().unwrap().int_in.is_empty(),
             "drain_stale_responses drained the lingering IN reply"
         );
+    }
+
+    // --- (i) Helios PRO sticky DATA0/DATA1 toggle regression tests -----------
+    //
+    // Models the exact macOS XHCI + Helios PRO firmware interaction:
+    // `set_alternate_setting(0, 1)` resets only the host's DATA0/DATA1 toggles
+    // to DATA0 while the device retains whatever toggle the previous session
+    // ended on. On a toggle mismatch, USB silently ACKs and discards duplicate
+    // packets (flipping only the sender's toggle), so an IN read times out.
+    // `clear_halt(ep)` (`CLEAR_FEATURE(ENDPOINT_HALT)`) resets both sides to
+    // DATA0.
+
+    #[derive(Clone, Default)]
+    struct ToggleMismatchUsb {
+        state: std::sync::Arc<std::sync::Mutex<ToggleUsbState>>,
+    }
+
+    #[derive(Default)]
+    struct ToggleUsbState {
+        host_bulk_out: bool,
+        dev_bulk_out: bool,
+        host_int_out: bool,
+        dev_int_out: bool,
+        host_int_in: bool,
+        dev_int_in: bool,
+        pending_in: std::collections::VecDeque<Vec<u8>>,
+        accepted_bulk_frames: usize,
+        int_out_packets_sent: usize,
+        reject_clear_halt: bool,
+    }
+
+    impl ToggleMismatchUsb {
+        /// Simulate `handle.set_alternate_setting(0, 1)`: host controller
+        /// resets its endpoint toggles to DATA0, device firmware does not.
+        fn simulate_set_interface(&self) {
+            let mut s = self.state.lock().unwrap();
+            s.host_bulk_out = false;
+            s.host_int_out = false;
+            s.host_int_in = false;
+        }
+
+        fn set_reject_clear_halt(&self, reject: bool) {
+            self.state.lock().unwrap().reject_clear_halt = reject;
+        }
+
+        fn accepted_bulk_frames(&self) -> usize {
+            self.state.lock().unwrap().accepted_bulk_frames
+        }
+
+        fn int_out_packets_sent(&self) -> usize {
+            self.state.lock().unwrap().int_out_packets_sent
+        }
+
+        fn reset_packet_counter(&self) {
+            self.state.lock().unwrap().int_out_packets_sent = 0;
+        }
+    }
+
+    impl UsbEndpoints for ToggleMismatchUsb {
+        fn write_bulk(&self, endpoint: u8, buf: &[u8], _t: Duration) -> rusb::Result<usize> {
+            assert_eq!(endpoint, ENDPOINT_BULK_OUT);
+            let mut s = self.state.lock().unwrap();
+            if s.host_bulk_out == s.dev_bulk_out {
+                s.dev_bulk_out = !s.dev_bulk_out;
+                s.accepted_bulk_frames += 1;
+            }
+            s.host_bulk_out = !s.host_bulk_out;
+            Ok(buf.len())
+        }
+
+        fn read_bulk(&self, _e: u8, _buf: &mut [u8], _t: Duration) -> rusb::Result<usize> {
+            Ok(0)
+        }
+
+        fn write_interrupt(&self, endpoint: u8, buf: &[u8], _t: Duration) -> rusb::Result<usize> {
+            assert_eq!(endpoint, ENDPOINT_INT_OUT);
+            let mut s = self.state.lock().unwrap();
+            s.int_out_packets_sent += 1;
+            if s.host_int_out == s.dev_int_out {
+                s.dev_int_out = !s.dev_int_out;
+                match buf.first().copied() {
+                    Some(CONTROL_GET_NAME) => {
+                        let mut reply = vec![0u8; 32];
+                        reply[0] = 0x85;
+                        let name = b"HeliosPRO (USB)";
+                        reply[1..1 + name.len()].copy_from_slice(name);
+                        s.pending_in.push_back(reply);
+                    }
+                    Some(CONTROL_GET_FIRMWARE_VERSION) => {
+                        s.pending_in.push_back(vec![0x84, 110, 0, 0, 0]);
+                    }
+                    _ => {}
+                }
+            }
+            // Host always flips on ACK (even when device discarded as duplicate).
+            s.host_int_out = !s.host_int_out;
+            Ok(buf.len())
+        }
+
+        fn read_interrupt(
+            &self,
+            endpoint: u8,
+            buf: &mut [u8],
+            _t: Duration,
+        ) -> rusb::Result<usize> {
+            assert_eq!(endpoint, ENDPOINT_INT_IN);
+            let mut s = self.state.lock().unwrap();
+            let Some(reply) = s.pending_in.pop_front() else {
+                return Err(rusb::Error::Timeout);
+            };
+            // Device transmits with `dev_int_in` and flips on ACK.
+            let dev_toggle = s.dev_int_in;
+            s.dev_int_in = !s.dev_int_in;
+            if s.host_int_in == dev_toggle {
+                s.host_int_in = !s.host_int_in;
+                let n = reply.len().min(buf.len());
+                buf[..n].copy_from_slice(&reply[..n]);
+                Ok(n)
+            } else {
+                // Host discards duplicate IN packet, keeps `host_int_in`, times out.
+                Err(rusb::Error::Timeout)
+            }
+        }
+
+        fn clear_halt(&self, endpoint: u8) -> rusb::Result<()> {
+            let mut s = self.state.lock().unwrap();
+            if s.reject_clear_halt {
+                return Err(rusb::Error::NotSupported);
+            }
+            match endpoint {
+                ENDPOINT_BULK_OUT => {
+                    s.host_bulk_out = false;
+                    s.dev_bulk_out = false;
+                }
+                ENDPOINT_INT_OUT => {
+                    s.host_int_out = false;
+                    s.dev_int_out = false;
+                }
+                ENDPOINT_INT_IN => {
+                    s.host_int_in = false;
+                    s.dev_int_in = false;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn release_interface(&self, _i: u8) -> rusb::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repeated_name_probes_succeed_across_reopens_with_sticky_device_toggles() {
+        let usb = ToggleMismatchUsb::default();
+        for scan in 0..6 {
+            usb.simulate_set_interface();
+            let comm = HeliosComm::from_parts(usb.clone(), None);
+            let name = comm
+                .probe_name(Duration::ZERO)
+                .unwrap_or_else(|e| panic!("scan {scan} failed: {e}"));
+            assert_eq!(name, "HeliosPRO (USB)");
+        }
+    }
+
+    #[test]
+    fn init_session_succeeds_after_name_probe_and_delivers_first_bulk_frame() {
+        let usb = ToggleMismatchUsb::default();
+
+        // A prior session sent an odd bulk frame, leaving EP 0x02 at DATA1.
+        {
+            let prev = HeliosComm::from_parts(usb.clone(), None);
+            prev.write_frame_buffer(&[0u8; 12]).unwrap();
+            assert_eq!(usb.accepted_bulk_frames(), 1);
+        }
+
+        // Discovery's `read_name()` runs immediately before `open()` inside
+        // `open_by_id`, leaving EP 0x06 and EP 0x83 at DATA1.
+        usb.simulate_set_interface();
+        let probe_comm = HeliosComm::from_parts(usb.clone(), None);
+        assert_eq!(
+            probe_comm.probe_name(Duration::ZERO).unwrap(),
+            "HeliosPRO (USB)"
+        );
+
+        // `open()` re-opens and selects alt setting 1 (host resets to DATA0).
+        usb.simulate_set_interface();
+        usb.reset_packet_counter();
+        let mut session_comm = HeliosComm::from_parts(usb.clone(), None);
+        session_comm.init_session(Duration::ZERO).unwrap();
+
+        assert_eq!(session_comm.firmware_version, Some(110));
+        // Exactly 2 interrupt-OUT packets: 1 firmware probe (no retries needed)
+        // + 1 SDK version notification.
+        assert_eq!(usb.int_out_packets_sent(), 2);
+
+        // First bulk frame must be accepted, not silently dropped on DATA1.
+        session_comm.write_frame_buffer(&[0u8; 12]).unwrap();
+        assert_eq!(usb.accepted_bulk_frames(), 2);
+    }
+
+    #[test]
+    fn init_session_recovers_via_probe_retries_when_clear_halt_is_unsupported() {
+        let usb = ToggleMismatchUsb::default();
+
+        // Leave EP 0x06 and EP 0x83 on DATA1 via a normal name probe.
+        usb.simulate_set_interface();
+        let probe_comm = HeliosComm::from_parts(usb.clone(), None);
+        assert_eq!(
+            probe_comm.probe_name(Duration::ZERO).unwrap(),
+            "HeliosPRO (USB)"
+        );
+
+        // Simulate firmware that rejects `clear_halt` on an un-halted pipe.
+        usb.set_reject_clear_halt(true);
+        usb.simulate_set_interface();
+        let mut session_comm = HeliosComm::from_parts(usb.clone(), None);
+        session_comm.init_session(Duration::ZERO).unwrap();
+
+        assert_eq!(session_comm.firmware_version, Some(110));
     }
 
     // --- leak_handle consumes without closing (smoke) ------------------------
