@@ -15,9 +15,49 @@ use crate::protocols::usb_transfer::UsbEndpoints;
 use rusb::UsbContext;
 use std::time::Duration;
 
-/// Timeout for data endpoint transfers. Zero means infinite/blocking,
-/// matching the reference C implementation for natural backpressure.
-const DATA_TIMEOUT: Duration = Duration::ZERO;
+// Data endpoint timeout
+// ---------------------
+//
+// The data endpoint blocks (NAKs) until the device ring has room, and the
+// `BlockingFifo` adapter relies on that for pacing. The reference
+// implementation waits forever (timeout 0), but then a device that stops
+// draining without leaving the bus wedges the scheduler thread for good:
+// disarm and stop are never handled. So each transfer gets a finite bound,
+// computed per transfer by `Stream::data_write_timeout`:
+//
+//   longest legitimate wait = (ring + transfer) / rate
+//
+// A transfer can be refused until the whole ring ahead of it has drained, then
+// its own samples have to fit: `ring` samples (device-reported, 768 measured
+// on a LaserDock, see the `usb_probe` example) plus the transfer
+// (`bulk_packet_sample_count`, 64 in practice). `rate` is the slowest rate any
+// sample still in the ring was queued at, since samples queued before a rate
+// increase still play at the old rate.
+//
+//   bound = DATA_DRAIN_SAFETY_FACTOR * legitimate wait + DATA_TIMEOUT_FLOOR
+//
+// The factor 2 covers what is not measured: whether the firmware accepts a
+// packet as soon as one packet of room frees up or only later, and device
+// clock tolerance. The floor covers host-side latency (USB scheduling, a
+// preempted thread). It reuses `CONTROL_TIMEOUT`, the crate's existing "this
+// device did not answer" bound on the same device's control endpoint.
+//
+// Results with the measured ring (768) and packet (64):
+//   35 kpps 1.048 s | 30 kpps 1.055 s | 1 kpps 2.66 s | 100 pps 17.6 s | 1 pps 28 min
+//
+// There is deliberately no cap: a cap below the legitimate wait would turn
+// normal low-rate playback into a disconnect loop. Below ~800 pps the bound,
+// like the legitimate blocking it has to clear, exceeds a second.
+
+/// Multiplier on the longest legitimate drain wait (see above).
+const DATA_DRAIN_SAFETY_FACTOR: f64 = 2.0;
+
+/// Fixed part of the data-write bound (see above).
+const DATA_TIMEOUT_FLOOR: Duration = CONTROL_TIMEOUT;
+
+/// Ring size assumed when the device reports 0: over 5x the 768 measured, so
+/// an unreported ring errs towards a longer bound, never a spurious timeout.
+const FALLBACK_RINGBUFFER_CAPACITY: u32 = 4096;
 
 /// Default X flip. Matches the reference laserdocklib: flip X, not Y. Flipping
 /// both would mirror output relative to the reference.
@@ -44,6 +84,10 @@ pub struct Stream<H: UsbEndpoints> {
     flip_y: bool,
     /// Reusable byte buffer for USB data transfers (avoids per-send allocation).
     send_buffer: Vec<u8>,
+    /// Slowest rate programmed since the ring was last cleared: samples queued
+    /// at it may still be in the ring, so it sets the data-write bound.
+    /// 0 = unknown (use `info.current_rate`).
+    slowest_rate_in_ring: u32,
 }
 
 impl<T: UsbContext> Stream<rusb::DeviceHandle<T>> {
@@ -73,10 +117,12 @@ impl<T: UsbContext> Stream<rusb::DeviceHandle<T>> {
             flip_x: DEFAULT_FLIP_X,
             flip_y: DEFAULT_FLIP_Y,
             send_buffer: Vec::new(),
+            slowest_rate_in_ring: 0,
         };
 
         // Read device information
         stream.refresh_device_info()?;
+        stream.slowest_rate_in_ring = stream.info.current_rate;
         stream.status = DeviceStatus::Initialized;
 
         Ok(stream)
@@ -155,6 +201,10 @@ impl<H: UsbEndpoints> Stream<H> {
     pub fn set_rate(&mut self, rate: u32) -> Result<()> {
         self.set_u32(CMD_SET_DAC_RATE, rate)?;
         self.info.current_rate = rate;
+        self.slowest_rate_in_ring = match self.slowest_rate_in_ring {
+            0 => rate,
+            slowest => slowest.min(rate),
+        };
         Ok(())
     }
 
@@ -167,6 +217,8 @@ impl<H: UsbEndpoints> Stream<H> {
     pub fn clear_ringbuffer(&mut self) -> Result<()> {
         self.set_u8(CMD_CLEAR_RINGBUFFER, 0x00)?;
         self.info.ringbuffer_free_space = self.info.ringbuffer_capacity;
+        // Nothing queued at an older rate is left in the ring.
+        self.slowest_rate_in_ring = self.info.current_rate;
         Ok(())
     }
 
@@ -201,13 +253,36 @@ impl<H: UsbEndpoints> Stream<H> {
 
         let chunk_bytes = self.info.bulk_packet_sample_count as usize * SAMPLE_SIZE_BYTES;
         if chunk_bytes == 0 {
-            return Self::send_data_to_endpoint(&self.handle, &self.send_buffer);
+            let timeout = self.data_write_timeout(self.send_buffer.len() / SAMPLE_SIZE_BYTES);
+            return Self::send_data_to_endpoint(&self.handle, &self.send_buffer, timeout);
         }
 
+        let timeout = self.data_write_timeout(self.info.bulk_packet_sample_count as usize);
+        // Stops at the first failed transfer. The caller must not re-send this
+        // buffer: the transfers before it were accepted, and a timed-out one
+        // may have been partly accepted.
         for chunk in self.send_buffer.chunks(chunk_bytes) {
-            Self::send_data_to_endpoint(&self.handle, chunk)?;
+            Self::send_data_to_endpoint(&self.handle, chunk, timeout)?;
         }
         Ok(())
+    }
+
+    /// Bound for one data-endpoint transfer of `transfer_samples` samples:
+    /// twice the longest legitimate backpressure wait, plus a floor. See the
+    /// derivation at the top of this file.
+    pub(crate) fn data_write_timeout(&self, transfer_samples: usize) -> Duration {
+        let ring = match self.info.ringbuffer_capacity {
+            0 => FALLBACK_RINGBUFFER_CAPACITY,
+            n => n,
+        };
+        let rate = match (self.slowest_rate_in_ring, self.info.current_rate) {
+            (0, 0) => 1,
+            (0, current) => current,
+            (slowest, 0) => slowest,
+            (slowest, current) => slowest.min(current),
+        };
+        let legit_wait = (ring as f64 + transfer_samples as f64) / rate as f64;
+        Duration::from_secs_f64(DATA_DRAIN_SAFETY_FACTOR * legit_wait) + DATA_TIMEOUT_FLOOR
     }
 
     /// The rate this stream would program the device to for a requested `rate`,
@@ -332,10 +407,12 @@ impl<H: UsbEndpoints> Stream<H> {
 
     /// Send data to the data endpoint.
     ///
-    /// Uses an infinite timeout so the transfer blocks until the device accepts
-    /// the data, providing natural backpressure (matching the reference implementation).
-    fn send_data_to_endpoint(handle: &H, data: &[u8]) -> Result<()> {
-        let transferred = handle.write_bulk(ENDPOINT_DATA_OUT, data, DATA_TIMEOUT)?;
+    /// Blocks until the device accepts the data (natural backpressure), but at
+    /// most `timeout`. A transfer the device does not accept in time returns
+    /// `Usb(Timeout)`; one it accepted only partly before the timeout comes back
+    /// from libusb as a short write and is reported as `Usb(Io)`.
+    fn send_data_to_endpoint(handle: &H, data: &[u8], timeout: Duration) -> Result<()> {
+        let transferred = handle.write_bulk(ENDPOINT_DATA_OUT, data, timeout)?;
 
         if transferred != data.len() {
             return Err(Error::Usb(rusb::Error::Io));
@@ -370,11 +447,12 @@ impl<H: UsbEndpoints> Stream<H> {
     ) -> Self {
         Stream {
             handle,
-            info,
             status,
             flip_x,
             flip_y,
             send_buffer: Vec::new(),
+            slowest_rate_in_ring: info.current_rate,
+            info,
         }
     }
 }
@@ -404,6 +482,12 @@ mod tests {
         /// If set, the next data-endpoint write reports this many bytes instead
         /// of the full length (forces a short-write error).
         short_data_write: Option<usize>,
+        /// If true, the data endpoint never accepts anything: every write
+        /// returns `Timeout`, as libusb does when the device NAKs past the
+        /// transfer timeout. The fake does not sleep; it records the timeout.
+        data_never_accepts: bool,
+        /// The timeout passed to every data-endpoint write.
+        data_timeouts: Vec<Duration>,
     }
 
     impl FakeUsb {
@@ -420,10 +504,14 @@ mod tests {
     }
 
     impl UsbEndpoints for FakeUsb {
-        fn write_bulk(&self, endpoint: u8, buf: &[u8], _t: Duration) -> rusb::Result<usize> {
+        fn write_bulk(&self, endpoint: u8, buf: &[u8], t: Duration) -> rusb::Result<usize> {
             let mut inner = self.inner.lock().unwrap();
             inner.writes.push((endpoint, buf.to_vec()));
             if endpoint == ENDPOINT_DATA_OUT {
+                inner.data_timeouts.push(t);
+                if inner.data_never_accepts {
+                    return Err(rusb::Error::Timeout);
+                }
                 if let Some(n) = inner.short_data_write.take() {
                     return Ok(n);
                 }
@@ -605,6 +693,132 @@ mod tests {
                 .iter()
                 .all(|p| p.first() != Some(&CMD_SET_DAC_RATE)),
             "no SET_DAC_RATE when already at target"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Data-write bound (issue #49)
+    // -------------------------------------------------------------------------
+
+    /// Ring size and bulk packet as the LaserDock reports them.
+    fn laserdock_info(rate: u32) -> DeviceInfo {
+        DeviceInfo {
+            bulk_packet_sample_count: 64,
+            max_dac_rate: 35_000,
+            current_rate: rate,
+            ringbuffer_capacity: 768,
+            ..DeviceInfo::default()
+        }
+    }
+
+    /// The longest a single transfer of `samples` can legitimately block: the
+    /// whole ring ahead of it drains first, then the transfer itself.
+    fn longest_legit_wait(ring: u32, samples: usize, rate: u32) -> Duration {
+        Duration::from_secs_f64((ring as f64 + samples as f64) / rate as f64)
+    }
+
+    #[test]
+    fn data_endpoint_that_never_accepts_times_out_instead_of_blocking() {
+        let (mut stream, fake) = init_stream(laserdock_info(30_000));
+        fake.inner.lock().unwrap().data_never_accepts = true;
+        let samples: Vec<Sample> = (0..512).map(|_| sample_at(0, 0)).collect();
+
+        let result = stream.send_samples(&samples);
+
+        assert!(
+            matches!(result, Err(Error::Usb(rusb::Error::Timeout))),
+            "a refused transfer must surface as a timeout, got {result:?}"
+        );
+        let timeouts = fake.inner.lock().unwrap().data_timeouts.clone();
+        assert_eq!(
+            timeouts.len(),
+            1,
+            "give up at the first timed-out packet; never retry or skip ahead"
+        );
+        assert!(!timeouts[0].is_zero(), "zero means infinite in libusb");
+    }
+
+    #[test]
+    fn data_write_timeout_is_derived_from_ring_packet_and_rate() {
+        let (mut stream, fake) = init_stream(laserdock_info(30_000));
+        stream.send_samples(&[sample_at(0, 0); 64]).unwrap();
+        let t = fake.inner.lock().unwrap().data_timeouts[0];
+        // 2 x (768 ring + 64 packet) / 30 000 pps + 1 s floor = 1.0555 s
+        let expected = Duration::from_secs_f64(2.0 * 832.0 / 30_000.0) + CONTROL_TIMEOUT;
+        assert!(
+            t.abs_diff(expected) < Duration::from_millis(1),
+            "got {t:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn data_write_timeout_clears_the_longest_legitimate_wait_at_every_rate() {
+        for rate in [1, 7, 100, 1_000, 10_000, 30_000, 35_000] {
+            let (mut stream, fake) = init_stream(laserdock_info(rate));
+            stream.send_samples(&[sample_at(0, 0); 64]).unwrap();
+            let t = fake.inner.lock().unwrap().data_timeouts[0];
+            let legit = longest_legit_wait(768, 64, rate);
+            assert!(
+                t >= legit * 2 && t >= legit + CONTROL_TIMEOUT,
+                "rate {rate}: timeout {t:?} must clear the legit wait {legit:?} with margin"
+            );
+        }
+    }
+
+    #[test]
+    fn data_write_timeout_uses_the_slowest_rate_still_in_the_ring() {
+        // Samples queued at 1 kpps still drain at 1 kpps after a switch to
+        // 30 kpps, so the bound must not shrink until the ring is cleared.
+        let (mut stream, fake) = init_stream(laserdock_info(1_000));
+        stream.write_frame(&[sample_at(0, 0); 64], 1_000).unwrap();
+        stream.write_frame(&[sample_at(0, 0); 64], 30_000).unwrap();
+        stream.clear_ringbuffer().unwrap();
+        stream.write_frame(&[sample_at(0, 0); 64], 30_000).unwrap();
+
+        let t = fake.inner.lock().unwrap().data_timeouts.clone();
+        let at = |rate: u32| Duration::from_secs_f64(2.0 * 832.0 / rate as f64) + CONTROL_TIMEOUT;
+        assert!(t[0].abs_diff(at(1_000)) < Duration::from_millis(1), "{t:?}");
+        assert!(t[1].abs_diff(at(1_000)) < Duration::from_millis(1), "{t:?}");
+        assert!(
+            t[2].abs_diff(at(30_000)) < Duration::from_millis(1),
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn data_write_timeout_assumes_a_large_ring_when_unreported() {
+        let mut info = laserdock_info(30_000);
+        info.ringbuffer_capacity = 0;
+        let (mut stream, fake) = init_stream(info);
+        stream.send_samples(&[sample_at(0, 0); 64]).unwrap();
+        let t = fake.inner.lock().unwrap().data_timeouts[0];
+        assert!(t > longest_legit_wait(4_096, 64, 30_000) * 2, "{t:?}");
+    }
+
+    #[test]
+    fn dropping_a_timed_out_stream_disables_output_before_clearing_the_ring() {
+        // The backend drops the stream after a data-write timeout. Drop must
+        // fail dark: output off first, then the ring (with any partly
+        // accepted chunk) cleared, so nothing queued plays afterwards.
+        let (mut stream, fake) = init_stream(laserdock_info(30_000));
+        fake.inner.lock().unwrap().data_never_accepts = true;
+        assert!(stream.send_samples(&[sample_at(0, 0); 512]).is_err());
+        drop(stream);
+
+        let ctrl = fake.writes_to(ENDPOINT_CONTROL_OUT);
+        let off = ctrl
+            .iter()
+            .position(|p| p.as_slice() == [CMD_SET_OUTPUT, 0x00])
+            .expect("output disabled on drop");
+        let clear = ctrl
+            .iter()
+            .position(|p| p.first() == Some(&CMD_CLEAR_RINGBUFFER))
+            .expect("ring cleared on drop");
+        assert!(off < clear, "disable output before clearing the ring");
+        assert_eq!(
+            fake.writes_to(ENDPOINT_DATA_OUT).len(),
+            1,
+            "nothing re-sent after the timeout"
         );
     }
 }
