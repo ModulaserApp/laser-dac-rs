@@ -121,8 +121,14 @@ impl ReconnectPolicy {
 /// before even the first attempt instead of spinning disconnect→reopen→disconnect
 /// with zero delay. A genuine one-off disconnect (old or absent `last_reconnect`)
 /// still recovers instantly.
+///
+/// `cause` is the error that ended the previous connection. It is what
+/// `on_disconnect` receives, so an application can tell a pulled cable
+/// ([`Error::Disconnected`] from the transport) from a write timeout or a
+/// stall ceiling ([`Error::stall`]).
 pub(crate) fn reconnect_backend_with_retry<FStop, FValidate, FProgress>(
     policy: &ReconnectPolicy,
+    cause: &Error,
     last_reconnect: Option<Instant>,
     is_stopped: FStop,
     validate: FValidate,
@@ -143,7 +149,7 @@ where
         .unwrap_or_else(|p| p.into_inner())
         .take();
     if let Some(cb) = cb.as_mut() {
-        cb(&Error::disconnected("backend disconnected"));
+        cb(cause);
     }
     if cb.is_some() {
         *policy
@@ -539,6 +545,10 @@ mod tests {
         Ok(())
     }
 
+    fn test_cause() -> Error {
+        Error::disconnected("test cause")
+    }
+
     // -------------------------------------------------------------------------
     // reconnect_backend_with_retry edge cases
     // -------------------------------------------------------------------------
@@ -554,7 +564,8 @@ mod tests {
         let (policy, shutter_close_count, _disconnect_count) =
             make_policy(config, true, ConnectBehavior::Ok, connect_count.clone());
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, accept, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, accept, || {});
 
         let (info, backend) = result.expect("should reconnect");
         assert_eq!(info.id, MOCK_ID);
@@ -571,6 +582,33 @@ mod tests {
             shutter_close_count.load(Ordering::SeqCst),
             1,
             "reconnect must confirm shutter closure before returning"
+        );
+    }
+
+    /// `on_disconnect` must see the error that actually ended the session, not
+    /// a fixed placeholder, so applications can classify field disconnects.
+    #[test]
+    fn on_disconnect_receives_the_triggering_error() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let seen_cb = seen.clone();
+        let config = ReconnectConfig::new()
+            .max_retries(0)
+            .on_disconnect(move |err| seen_cb.lock().unwrap().push(err.to_string()));
+        let (policy, _, _) = make_policy(
+            config,
+            true,
+            ConnectBehavior::Ok,
+            Arc::new(AtomicUsize::new(0)),
+        );
+
+        let cause = Error::disconnected("USB device error: No such device");
+        let result = reconnect_backend_with_retry(&policy, &cause, None, || false, accept, || {});
+
+        assert!(matches!(result, Err(SessionExit::Disconnected)));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![cause.to_string()],
+            "on_disconnect must receive the triggering error"
         );
     }
 
@@ -600,7 +638,8 @@ mod tests {
         }));
         assert!(panicked.is_err(), "the scoped panic must have happened");
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, accept, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, accept, || {});
         assert!(result.is_ok(), "reconnect must survive the poisoned slot");
         assert_eq!(
             fired.load(Ordering::SeqCst),
@@ -619,7 +658,8 @@ mod tests {
         let (policy, _shutter_close_count, _disconnect_count) =
             make_policy(config, false, ConnectBehavior::Ok, connect_count.clone());
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, accept, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, accept, || {});
         assert_eq!(result.err(), Some(SessionExit::Disconnected));
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -644,8 +684,14 @@ mod tests {
         let (policy, _shutter_close_count, _disconnect_count) =
             make_policy(config, true, ConnectBehavior::Ok, connect_count.clone());
 
-        let result =
-            reconnect_backend_with_retry(&policy, Some(Instant::now()), is_stopped, accept, || {});
+        let result = reconnect_backend_with_retry(
+            &policy,
+            &test_cause(),
+            Some(Instant::now()),
+            is_stopped,
+            accept,
+            || {},
+        );
         assert_eq!(result.err(), Some(SessionExit::Stopped));
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -666,7 +712,8 @@ mod tests {
             connect_count.clone(),
         );
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, accept, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, accept, || {});
         assert_eq!(result.err(), Some(SessionExit::Disconnected));
         assert_eq!(
             connect_count.load(Ordering::SeqCst),
@@ -686,7 +733,8 @@ mod tests {
             connect_count.clone(),
         );
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, accept, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, accept, || {});
         assert_eq!(result.err(), Some(SessionExit::IncompatibleDevice));
         assert_eq!(connect_count.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -724,7 +772,8 @@ mod tests {
             }
         };
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, validate, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, validate, || {});
         assert_eq!(result.err(), Some(SessionExit::Disconnected));
         assert_eq!(validations.load(Ordering::SeqCst), 2);
         assert_eq!(connect_count.load(Ordering::SeqCst), 1);
@@ -754,7 +803,8 @@ mod tests {
             Err(SessionExit::IncompatibleDevice)
         };
 
-        let result = reconnect_backend_with_retry(&policy, None, || false, reject, || {});
+        let result =
+            reconnect_backend_with_retry(&policy, &test_cause(), None, || false, reject, || {});
         assert_eq!(result.err(), Some(SessionExit::IncompatibleDevice));
         assert!(
             validated.load(Ordering::SeqCst),

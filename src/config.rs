@@ -378,6 +378,17 @@ impl ReconnectConfig {
     }
 
     /// Register a callback invoked when a disconnect is detected.
+    ///
+    /// The callback receives the error that ended the connection:
+    ///
+    /// - [`Error::stall`](crate::Error::stall) returns `Some` when a bounded
+    ///   wait in the session gave up on a device that was still present: a
+    ///   write that timed out ([`StallKind::WriteTimeout`](crate::StallKind::WriteTimeout))
+    ///   or a frame-swap device that stayed "not ready" past its stall ceiling
+    ///   ([`StallKind::FrameReadyStall`](crate::StallKind::FrameReadyStall)).
+    /// - Otherwise it is the transport's own error, typically
+    ///   [`Error::Disconnected`](crate::Error::Disconnected) for a device that
+    ///   went away (e.g. `"USB device error: No such device ..."`).
     pub fn on_disconnect<F>(mut self, f: F) -> Self
     where
         F: FnMut(&crate::Error) + Send + 'static,

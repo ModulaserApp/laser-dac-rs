@@ -1,9 +1,10 @@
 //! UsbFrameSwap adapter — atomic frame upload to double-buffered DACs (Helios).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::{BackendKind, WriteOutcome};
-use crate::device::DacInfo;
+use crate::device::{DacCapabilities, DacInfo};
+use crate::error::{Error, StallKind};
 
 use super::super::content_source::ContentSourceKind;
 use super::{LoopCtx, OutputModelAdapter, StepOutcome};
@@ -14,10 +15,39 @@ use super::{LoopCtx, OutputModelAdapter, StepOutcome};
 /// connection for ≥150 ms.
 const MAX_TRANSIENT_WRITE_RETRIES: u32 = 3;
 
+/// Fixed part of the frame-swap stall ceiling, on top of the play time of the
+/// frames the device may still be working through (see
+/// [`UsbFrameSwapAdapter::stall_ceiling`]).
+///
+/// It absorbs everything that is not frame play time: the USB status
+/// round-trip, OS scheduling of this thread, and the device noticing the end
+/// of a frame. It matches `NetworkFifoAdapter`'s `WOULDBLOCK_STALL_TIMEOUT`,
+/// the crate's existing "device stopped making progress" bound.
+const FRAME_STALL_MARGIN: Duration = Duration::from_secs(2);
+
+/// Play time of one frame: `points / pps`.
+///
+/// `pps` is clamped into the device's advertised range first, because that is
+/// the rate the backend encodes (Helios clamps to `7..=65535`): a request
+/// above `pps_max` plays *slower* than requested and the unclamped rate would
+/// underestimate how long the device is busy.
+fn frame_play_time(points: usize, pps: u32, caps: &DacCapabilities) -> Duration {
+    let lo = caps.pps_min.max(1);
+    let hi = caps.pps_max.max(lo);
+    Duration::from_secs_f64(points as f64 / pps.clamp(lo, hi) as f64)
+}
+
 pub(crate) struct UsbFrameSwapAdapter {
     write_pending: bool,
     /// Consecutive transient write errors on the current cached frame.
     transient_retries: u32,
+    /// Play time of the last two frames written, newest last. Kept across
+    /// reconnects and arm/disarm: the device may still be playing them.
+    recent_play: [Option<Duration>; 2],
+    /// When the current wait for "ready" (or for a `WouldBlock` write to
+    /// clear) began: the last successful write, or the first unsuccessful
+    /// poll since. `None` while the device is making progress.
+    waiting_since: Option<Instant>,
 }
 
 impl UsbFrameSwapAdapter {
@@ -25,7 +55,71 @@ impl UsbFrameSwapAdapter {
         Self {
             write_pending: false,
             transient_retries: 0,
+            recent_play: [None, None],
+            waiting_since: None,
         }
+    }
+
+    /// Longest time the device may legitimately refuse a new frame.
+    ///
+    /// After frame N is written, a double-buffered device (Helios) becomes
+    /// ready again when it starts playing N, i.e. when frame N-1 ends; that
+    /// wait is at most the play time of N-1. We allow the play time of *both*
+    /// N-1 and N, so a backend that queues one frame deeper (external
+    /// `FrameSwapBackend`s such as ShowNET, whose depth the crate cannot see)
+    /// is also covered, plus [`FRAME_STALL_MARGIN`]. A frame's play time uses
+    /// the rate it was written at, so a PPS change between frames is covered.
+    ///
+    /// Example: two 4095-point Helios frames at 7 pps play 585 s each, so the
+    /// ceiling is ~1172 s; the same frames at 30 kpps give ~2.27 s.
+    ///
+    /// Before this adapter has written anything, the device may still be
+    /// playing a frame we know nothing about (Helios does not stop on open).
+    /// We assume one full-capacity frame at the current rate.
+    fn stall_ceiling(&self, caps: &DacCapabilities, frame_capacity: usize, pps: u32) -> Duration {
+        let busy = match self.recent_play {
+            [None, None] => frame_play_time(frame_capacity, pps, caps),
+            [a, b] => a.unwrap_or_default() + b.unwrap_or_default(),
+        };
+        busy + FRAME_STALL_MARGIN
+    }
+
+    /// Record an unsuccessful poll (not ready, or `WouldBlock`). Returns the
+    /// stall error once the wait has exceeded the ceiling.
+    fn check_stall(&mut self, ctx: &mut LoopCtx<'_>, what: &str) -> Option<Error> {
+        let now = ctx.clock.now();
+        let since = *self.waiting_since.get_or_insert(now);
+        let caps = ctx.backend.caps();
+        let capacity = ctx
+            .backend
+            .frame_capacity()
+            .unwrap_or(caps.max_points_per_chunk);
+        let ceiling = self.stall_ceiling(caps, capacity, ctx.pps);
+        let waited = now.saturating_duration_since(since);
+        if waited < ceiling {
+            return None;
+        }
+        Some(Error::stalled(
+            StallKind::FrameReadyStall,
+            waited,
+            format!(
+                "{what} for {waited:?} (ceiling {ceiling:?}: last frames play {:?}, pps {})",
+                self.recent_play, ctx.pps
+            ),
+        ))
+    }
+
+    /// Give up on a stalled device: fail dark (close the shutter while the
+    /// device may still answer), then disconnect so reconnect engages.
+    fn disconnect_stalled(&mut self, ctx: &mut LoopCtx<'_>, err: Error) -> StepOutcome {
+        log::warn!("frame-swap device stalled, treating as disconnect: {err}");
+        ctx.backend.close_and_disconnect();
+        *ctx.shutter_open = super::ShutterState::Unknown;
+        self.write_pending = false;
+        self.transient_retries = 0;
+        self.waiting_since = None;
+        (ctx.error_sink)(err);
+        StepOutcome::Disconnected
     }
 }
 
@@ -34,6 +128,9 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
         match ctx.backend.is_ready_for_frame() {
             Ok(true) => {}
             Ok(false) => {
+                if let Some(err) = self.check_stall(ctx, "device not ready") {
+                    return self.disconnect_stalled(ctx, err);
+                }
                 if let Err(outcome) = ctx.sleep_with_control_check(Duration::from_millis(1)) {
                     return outcome;
                 }
@@ -57,6 +154,8 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
 
         if !self.write_pending {
             if source.produce_frame(ctx.pps, ctx.is_armed).is_empty() {
+                // Ready with nothing to send: the device is not stalled.
+                self.waiting_since = None;
                 ctx.sleep_and_mark_activity(Duration::from_millis(1));
                 return StepOutcome::Continue;
             }
@@ -85,11 +184,20 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
                 source.commit_written(n, ctx.is_armed);
                 self.write_pending = false;
                 self.transient_retries = 0;
+                self.recent_play = [
+                    self.recent_play[1],
+                    Some(frame_play_time(n, ctx.pps, ctx.backend.caps())),
+                ];
+                // The stall clock restarts at each accepted frame.
+                self.waiting_since = Some(ctx.clock.now());
                 if ctx.pps > 0 && n > 0 {
                     post_write_frame_secs = Some(n as f64 / ctx.pps as f64);
                 }
             }
             Ok(WriteOutcome::WouldBlock) => {
+                if let Some(err) = self.check_stall(ctx, "frame write would block") {
+                    return self.disconnect_stalled(ctx, err);
+                }
                 ctx.metrics.mark_loop_activity();
                 ctx.sleep_and_mark_activity(Duration::from_millis(1));
             }
@@ -142,6 +250,9 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
     fn on_reconnect(&mut self, _info: &DacInfo, _backend: &mut BackendKind) {
         self.write_pending = false;
         self.transient_retries = 0;
+        // A fresh connection starts a fresh wait. `recent_play` is kept: the
+        // device may still be playing the frames written before the drop.
+        self.waiting_since = None;
     }
 
     fn on_state_change(&mut self, _armed: bool) {
@@ -596,5 +707,293 @@ mod tests {
             writes.lock().unwrap().len() as u32,
             MAX_TRANSIENT_WRITE_RETRIES + 1
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Stall ceiling (issue #49): a device that never becomes ready, or keeps
+    // answering WouldBlock, must end in a disconnect; a long frame at low PPS
+    // must not.
+    // -------------------------------------------------------------------------
+
+    use crate::error::StallKind;
+    use crate::presentation::output_model::FakeClock;
+    use std::time::Duration;
+
+    /// Scripted frame-swap backend for stall tests. `ready` and `write_outcome`
+    /// are read on every call, so "not ready forever" needs no queue.
+    struct StallBackend {
+        caps: DacCapabilities,
+        ready: Arc<AtomicBool>,
+        would_block: Arc<AtomicBool>,
+        writes: Arc<Mutex<Vec<usize>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl DacBackend for StallBackend {
+        fn dac_type(&self) -> DacType {
+            DacType::Custom("StallFrameSwap".into())
+        }
+        fn caps(&self) -> &DacCapabilities {
+            &self.caps
+        }
+        fn connect(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn disconnect(&mut self) -> DacResult<()> {
+            self.events.lock().unwrap().push("disconnect");
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn stop(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn set_shutter(&mut self, open: bool) -> DacResult<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(if open { "open" } else { "close" });
+            Ok(())
+        }
+    }
+
+    impl FrameSwapBackend for StallBackend {
+        fn frame_capacity(&self) -> usize {
+            self.caps.max_points_per_chunk
+        }
+        fn is_ready_for_frame(&mut self) -> bool {
+            self.ready.load(Ordering::SeqCst)
+        }
+        fn write_frame(&mut self, _pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+            if self.would_block.load(Ordering::SeqCst) {
+                return Ok(WriteOutcome::WouldBlock);
+            }
+            self.writes.lock().unwrap().push(points.len());
+            Ok(WriteOutcome::Written)
+        }
+    }
+
+    /// Helios-like limits: 7..65535 pps, 4095-point frames.
+    fn helios_caps() -> DacCapabilities {
+        DacCapabilities {
+            pps_min: 7,
+            pps_max: 65_535,
+            max_points_per_chunk: 4_095,
+            output_model: OutputModel::UsbFrameSwap,
+        }
+    }
+
+    struct StallHarness {
+        backend: BackendKind,
+        adapter: UsbFrameSwapAdapter,
+        pipeline: SlicePipeline,
+        control: SessionControl,
+        rx: mpsc::Receiver<ControlMsg>,
+        metrics: FrameSessionMetrics,
+        shutter: crate::presentation::output_model::ShutterState,
+        clock: FakeClock,
+        ready: Arc<AtomicBool>,
+        would_block: Arc<AtomicBool>,
+        writes: Arc<Mutex<Vec<usize>>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        errors: Vec<Error>,
+        pps: u32,
+    }
+
+    impl StallHarness {
+        fn new(frame_points: usize, pps: u32) -> Self {
+            let ready = Arc::new(AtomicBool::new(true));
+            let would_block = Arc::new(AtomicBool::new(false));
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let backend = BackendKind::FrameSwap(Box::new(StallBackend {
+                caps: helios_caps(),
+                ready: Arc::clone(&ready),
+                would_block: Arc::clone(&would_block),
+                writes: Arc::clone(&writes),
+                events: Arc::clone(&events),
+            }));
+            let mut engine =
+                PresentationEngine::new(Box::new(|_, _, _| TransitionPlan::Transition(Vec::new())));
+            engine.set_frame_capacity(Some(4_095));
+            let pts: Vec<LaserPoint> = (0..frame_points)
+                .map(|i| LaserPoint::new((i % 100) as f32 * 0.01, 0.0, 1000, 1000, 1000, 1000))
+                .collect();
+            engine.set_pending(Frame::new(pts));
+            let pipeline = SlicePipeline::new(
+                engine,
+                std::time::Duration::ZERO,
+                None,
+                IdlePolicy::Blank,
+                0,
+            );
+            let adapter = UsbFrameSwapAdapter::new(&backend);
+            let (tx, rx) = mpsc::channel::<ControlMsg>();
+            let control = SessionControl::new(tx, std::time::Duration::ZERO, pps);
+            Self {
+                backend,
+                adapter,
+                pipeline,
+                control,
+                rx,
+                metrics: FrameSessionMetrics::new(true),
+                shutter: crate::presentation::output_model::ShutterState::Closed,
+                clock: FakeClock::new(),
+                ready,
+                would_block,
+                writes,
+                events,
+                errors: Vec::new(),
+                pps,
+            }
+        }
+
+        fn step(&mut self) -> StepOutcome {
+            let source =
+                ContentSourceKind::Frame(&mut self.pipeline as &mut dyn FrameContentSource);
+            let errors = &mut self.errors;
+            let mut sink = |e: Error| errors.push(e);
+            let mut ctx = LoopCtx {
+                backend: &mut self.backend,
+                source,
+                control: &self.control,
+                control_rx: &self.rx,
+                metrics: &self.metrics,
+                shutter_open: &mut self.shutter,
+                error_sink: &mut sink,
+                target_buffer: std::time::Duration::from_millis(20),
+                pps: self.pps,
+                is_armed: true,
+                clock: &self.clock,
+            };
+            self.adapter.step(&mut ctx)
+        }
+
+        /// Step until the adapter returns `Disconnected` or `limit` of virtual
+        /// time passes. Returns the virtual time elapsed and whether it
+        /// disconnected.
+        fn run_until_disconnect(&mut self, limit: Duration) -> (Duration, bool) {
+            let start = self.clock.now();
+            while self.clock.now() - start < limit {
+                if let StepOutcome::Disconnected = self.step() {
+                    return (self.clock.now() - start, true);
+                }
+            }
+            (self.clock.now() - start, false)
+        }
+    }
+
+    use crate::presentation::output_model::Clock;
+
+    fn assert_frame_ready_stall(errors: &[Error]) {
+        let stall = errors
+            .iter()
+            .find_map(Error::stall)
+            .expect("stall disconnect must report a StallError");
+        assert_eq!(stall.kind(), StallKind::FrameReadyStall);
+    }
+
+    #[test]
+    fn not_ready_forever_from_connect_ends_in_disconnect() {
+        // Nothing written yet: the device answers "not ready" from the start.
+        let mut h = StallHarness::new(1_000, 30_000);
+        h.ready.store(false, Ordering::SeqCst);
+
+        let (elapsed, disconnected) = h.run_until_disconnect(Duration::from_secs(60));
+
+        assert!(disconnected, "a device that is never ready must disconnect");
+        assert!(
+            elapsed <= Duration::from_secs(5),
+            "stall must be detected promptly at 30 kpps, took {elapsed:?}"
+        );
+        assert_eq!(h.writes.lock().unwrap().len(), 0);
+        assert_frame_ready_stall(&h.errors);
+        let events = h.events.lock().unwrap();
+        let close = events.iter().position(|e| *e == "close");
+        let disc = events.iter().position(|e| *e == "disconnect");
+        assert!(
+            matches!((close, disc), (Some(c), Some(d)) if c < d),
+            "stall must close the shutter, then disconnect: {events:?}"
+        );
+    }
+
+    #[test]
+    fn not_ready_forever_after_a_frame_ends_in_disconnect() {
+        let mut h = StallHarness::new(1_000, 30_000);
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert_eq!(h.writes.lock().unwrap().len(), 1);
+        h.ready.store(false, Ordering::SeqCst);
+
+        let (elapsed, disconnected) = h.run_until_disconnect(Duration::from_secs(60));
+
+        assert!(disconnected, "device stuck not-ready must disconnect");
+        assert!(elapsed <= Duration::from_secs(5), "took {elapsed:?}");
+        assert_frame_ready_stall(&h.errors);
+    }
+
+    #[test]
+    fn would_block_forever_ends_in_disconnect() {
+        let mut h = StallHarness::new(1_000, 30_000);
+        h.would_block.store(true, Ordering::SeqCst);
+
+        let (elapsed, disconnected) = h.run_until_disconnect(Duration::from_secs(60));
+
+        assert!(disconnected, "continuous WouldBlock must disconnect");
+        assert!(elapsed <= Duration::from_secs(5), "took {elapsed:?}");
+        assert_frame_ready_stall(&h.errors);
+    }
+
+    #[test]
+    fn dense_frame_at_low_pps_does_not_trip_the_ceiling() {
+        // 4095 points at Helios' minimum 7 pps plays for 585 s. The device is
+        // legitimately not ready for that long after the next frame is queued.
+        const POINTS: usize = 4_095;
+        const PPS: u32 = 7;
+        let play = Duration::from_secs_f64(POINTS as f64 / PPS as f64);
+        let mut h = StallHarness::new(POINTS, PPS);
+
+        // Two frames queued back to back (device playing #1, #2 waiting).
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert_eq!(h.writes.lock().unwrap().len(), 2);
+
+        h.ready.store(false, Ordering::SeqCst);
+        let (_, disconnected) = h.run_until_disconnect(play);
+        assert!(
+            !disconnected,
+            "not-ready for one frame's play time ({play:?}) is legitimate"
+        );
+        assert!(h.errors.is_empty(), "no error expected: {:?}", h.errors);
+
+        // The device frees its buffer; playback continues normally.
+        h.ready.store(true, Ordering::SeqCst);
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert_eq!(h.writes.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn dense_frame_at_low_pps_still_has_a_ceiling() {
+        const POINTS: usize = 4_095;
+        const PPS: u32 = 7;
+        let play = Duration::from_secs_f64(POINTS as f64 / PPS as f64);
+        let mut h = StallHarness::new(POINTS, PPS);
+        let written_at = h.clock.now();
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        h.ready.store(false, Ordering::SeqCst);
+
+        let (_, disconnected) = h.run_until_disconnect(play * 4);
+        let since_write = h.clock.now() - written_at;
+
+        assert!(disconnected, "a stuck device must still trip eventually");
+        assert!(
+            since_write >= play,
+            "must not trip before the frame plays out ({since_write:?} < {play:?})"
+        );
+        assert!(
+            since_write <= play * 2 + Duration::from_secs(3),
+            "ceiling must stay near the derived bound, took {since_write:?}"
+        );
+        assert_frame_ready_stall(&h.errors);
     }
 }
