@@ -92,7 +92,10 @@ impl OutputModelAdapter for BlockingFifoAdapter {
         }
 
         // Blocking write: `try_write` stalls until the device ring accepts the
-        // whole chunk, which is the pacing we rely on.
+        // whole chunk, which is the pacing we rely on. The backend bounds the
+        // stall (LaserCube USB: `Stream::data_write_timeout`) and reports a
+        // device that stops draining as an error, which ends below in a
+        // disconnect; stop and disarm are handled once it returns.
         let (n, outcome) = match source.cached_slice() {
             Some(slice) => (slice.len(), ctx.backend.try_write(pps, slice)),
             None => {
@@ -122,13 +125,20 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 ctx.sleep_and_mark_activity(Duration::from_micros(100));
             }
             Err(e) if e.is_stopped() => return StepOutcome::Stopped,
-            Err(e) if e.is_disconnected() => {
-                (ctx.error_sink)(e);
-                return StepOutcome::Disconnected;
-            }
             Err(e) => {
-                log::warn!("write error, disconnecting backend: {e}");
-                let _ = ctx.backend.disconnect();
+                // Never re-send a chunk whose write failed. A bounded blocking
+                // write that timed out may have been partly accepted, so a
+                // retry would duplicate the accepted points or tear the chunk.
+                // The backend has already tried to make the device dark
+                // (LaserCube USB drops its stream, which sends output-off and
+                // ring-clear). That is best effort: those commands can time
+                // out on a wedged device and their result is not checked.
+                source.discard_cached();
+                self.has_retain = false;
+                if !e.is_disconnected() {
+                    log::warn!("write error, disconnecting backend: {e}");
+                    let _ = ctx.backend.disconnect();
+                }
                 (ctx.error_sink)(e);
                 return StepOutcome::Disconnected;
             }
@@ -191,6 +201,8 @@ mod tests {
         writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
         resets: Arc<AtomicUsize>,
         estimator: Box<dyn BufferEstimator>,
+        /// If set, the next write fails with this error (taken once).
+        next_error: Arc<Mutex<Option<crate::error::Error>>>,
     }
 
     impl DacBackend for FakeBlockingFifo {
@@ -224,6 +236,9 @@ mod tests {
             points: &[LaserPoint],
         ) -> DacResult<WriteOutcome> {
             self.writes.lock().unwrap().push(points.to_vec());
+            if let Some(e) = self.next_error.lock().unwrap().take() {
+                return Err(e);
+            }
             Ok(WriteOutcome::Written)
         }
         fn estimator(&self) -> &dyn BufferEstimator {
@@ -261,17 +276,20 @@ mod tests {
         shutter: crate::presentation::output_model::ShutterState,
         writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
         resets: Arc<AtomicUsize>,
+        next_error: Arc<Mutex<Option<crate::error::Error>>>,
     }
 
     impl Harness {
         fn new() -> Self {
             let writes = Arc::new(Mutex::new(Vec::new()));
             let resets = Arc::new(AtomicUsize::new(0));
+            let next_error = Arc::new(Mutex::new(None));
             let backend = FakeBlockingFifo {
                 caps: caps(),
                 writes: Arc::clone(&writes),
                 resets: Arc::clone(&resets),
                 estimator: Box::new(SoftwareDecayEstimator::new()),
+                next_error: Arc::clone(&next_error),
             };
             let backend = BackendKind::Fifo(Box::new(backend));
             let adapter = BlockingFifoAdapter::new(&backend);
@@ -300,6 +318,7 @@ mod tests {
                 shutter: crate::presentation::output_model::ShutterState::Closed,
                 writes,
                 resets,
+                next_error,
             }
         }
 
@@ -338,6 +357,28 @@ mod tests {
             };
             self.adapter.drain_and_blank(&mut ctx, timeout);
         }
+    }
+
+    #[test]
+    fn failed_write_drops_the_retained_chunk_instead_of_resending_it() {
+        // A timed-out bulk write may have been partly accepted by the device.
+        // Re-sending the chunk would duplicate (or tear) points, so a failed
+        // write must leave nothing retained.
+        let mut h = Harness::new();
+        *h.next_error.lock().unwrap() = Some(crate::error::Error::stalled(
+            crate::error::StallKind::WriteTimeout,
+            std::time::Duration::from_secs(1),
+            "test",
+        ));
+        assert!(matches!(h.step(true), StepOutcome::Disconnected));
+        assert!(
+            h.pipeline.cached_slice().is_none(),
+            "the failed chunk must not stay cached for a retry"
+        );
+        assert!(
+            !h.adapter.has_retain,
+            "no retained chunk after a failed write"
+        );
     }
 
     #[test]
@@ -428,6 +469,7 @@ mod tests {
             estimator: Box::new(CapturingEstimator {
                 queried_pps: Arc::clone(&queried_pps),
             }),
+            next_error: Arc::new(Mutex::new(None)),
         };
         let mut backend = BackendKind::Fifo(Box::new(backend));
 

@@ -115,7 +115,7 @@ pub mod stream;
 pub mod types;
 
 // Crate-level error types
-pub use error::{Error, Result};
+pub use error::{Error, Result, StallError, StallKind};
 
 // Backend traits and types
 pub use backend::{BackendKind, DacBackend, FifoBackend, FrameSwapBackend, WriteOutcome};

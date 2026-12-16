@@ -4679,6 +4679,367 @@ mod driver_run_virtual_clock {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Issue #49: bounded waits end in a disconnect, stop/disarm are honoured
+    // within the bound, and `on_disconnect` receives the triggering error.
+    // ---------------------------------------------------------------------
+
+    use crate::backend::FrameSwapBackend;
+    use crate::config::{IdlePolicy, ReconnectConfig};
+    use crate::device::EnabledDacTypes;
+    use crate::discovery::DacDiscovery;
+    use crate::error::StallKind;
+    use crate::presentation::content_source::FrameContentSource;
+    use crate::presentation::engine::PresentationEngine;
+    use crate::presentation::slice_pipeline::SlicePipeline;
+    use crate::presentation::{Frame, TransitionPlan};
+    use crate::reconnect::{ReconnectPolicy, ReconnectTarget};
+
+    /// The LaserCube USB data-write bound at 30 kpps with the measured
+    /// 768-sample ring and 64-sample packet: 2 x 832 / 30 000 s + 1 s.
+    fn lasercube_bound_30k() -> Duration {
+        Duration::from_secs_f64(2.0 * 832.0 / 30_000.0) + Duration::from_secs(1)
+    }
+
+    /// What a write on a wedged device does: blocks until the bound (advancing
+    /// the shared virtual clock, running `during_block` meanwhile, as an
+    /// application thread would), then fails the way the backend reports it.
+    struct WedgedBlockingBackend {
+        caps: DacCapabilities,
+        estimator: SoftwareDecayEstimator,
+        now: Arc<Mutex<Instant>>,
+        bound: Duration,
+        failure: Box<dyn Fn(Duration) -> Error + Send>,
+        during_block: Box<dyn FnMut() + Send>,
+        connected: bool,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl DacBackend for WedgedBlockingBackend {
+        fn dac_type(&self) -> DacType {
+            DacType::Custom("Wedged".into())
+        }
+        fn caps(&self) -> &DacCapabilities {
+            &self.caps
+        }
+        fn connect(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn disconnect(&mut self) -> DacResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+        fn stop(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn set_shutter(&mut self, open: bool) -> DacResult<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(if open { "open" } else { "close" });
+            Ok(())
+        }
+    }
+
+    impl FifoBackend for WedgedBlockingBackend {
+        fn try_write_points(
+            &mut self,
+            _pps: u32,
+            _points: &[LaserPoint],
+        ) -> DacResult<WriteOutcome> {
+            self.events.lock().unwrap().push("write");
+            (self.during_block)();
+            *self.now.lock().unwrap() += self.bound;
+            // Like the LaserCube backend: a timed-out stream is dropped, which
+            // disables output and clears the ring.
+            self.connected = false;
+            self.events.lock().unwrap().push("dark");
+            Err((self.failure)(self.bound))
+        }
+        fn estimator(&self) -> &dyn BufferEstimator {
+            &self.estimator
+        }
+    }
+
+    fn lasercube_write_timeout(bound: Duration) -> Error {
+        Error::stalled(StallKind::WriteTimeout, bound, "LaserCube USB data write")
+    }
+
+    /// A reconnect policy that records every `on_disconnect` error and never
+    /// reopens (no retries), so the session ends right after the callback.
+    fn recording_policy() -> (ReconnectPolicy, Arc<Mutex<Vec<Error>>>) {
+        let seen: Arc<Mutex<Vec<Error>>> = Arc::default();
+        let seen_cb = seen.clone();
+        let config = ReconnectConfig::new()
+            .max_retries(0)
+            .on_disconnect(move |e| seen_cb.lock().unwrap().push(e.duplicate()));
+        let target = ReconnectTarget {
+            device_id: "wedged:1".into(),
+            discovery_factory: Some(Box::new(|| DacDiscovery::new(EnabledDacTypes::none()))),
+        };
+        (ReconnectPolicy::new(config, target), seen)
+    }
+
+    fn pipeline_with_frame(points: usize) -> SlicePipeline {
+        let mut engine =
+            PresentationEngine::new(Box::new(|_, _, _| TransitionPlan::Transition(Vec::new())));
+        engine.set_frame_capacity(Some(4_095));
+        let pts: Vec<LaserPoint> = (0..points)
+            .map(|i| LaserPoint::new((i % 100) as f32 * 0.01, 0.0, 1000, 1000, 1000, 1000))
+            .collect();
+        engine.set_pending(Frame::new(pts));
+        SlicePipeline::new(engine, Duration::ZERO, None, IdlePolicy::Blank, 0)
+    }
+
+    struct WedgedRun {
+        exit: SessionExit,
+        virtual_elapsed: Duration,
+        disconnect_errors: Vec<Error>,
+        events: Vec<&'static str>,
+    }
+
+    /// Run an armed BlockingFifo session against a wedged backend.
+    fn run_wedged(
+        failure: Box<dyn Fn(Duration) -> Error + Send>,
+        during_block: impl Fn(&SessionControl) + Send + 'static,
+    ) -> WedgedRun {
+        let start = Instant::now();
+        let now = Arc::new(Mutex::new(start));
+        let clock = SharedVirtualClock {
+            now: Arc::clone(&now),
+            slept: Arc::new(Mutex::new(Duration::ZERO)),
+        };
+        let (tx, control_rx) = mpsc::channel::<ControlMsg>();
+        let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+        control.arm().unwrap();
+        let app_control = control.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let backend = BackendKind::Fifo(Box::new(WedgedBlockingBackend {
+            caps: DacCapabilities {
+                pps_min: 1,
+                pps_max: 35_000,
+                max_points_per_chunk: 4096,
+                output_model: OutputModel::BlockingFifo,
+            },
+            estimator: SoftwareDecayEstimator::new(),
+            now: Arc::clone(&now),
+            bound: lasercube_bound_30k(),
+            failure,
+            during_block: Box::new(move || during_block(&app_control)),
+            connected: true,
+            events: Arc::clone(&events),
+        }));
+        let (policy, seen) = recording_policy();
+        let inputs = DriverInputs {
+            backend,
+            source: SourceOwned::Fifo(Box::new(pipeline_with_frame(600))),
+            control,
+            control_rx,
+            metrics: FrameSessionMetrics::new(true),
+            reconnect_policy: Some(policy),
+            validator: Box::new(|_: &DacInfo, _: &BackendKind, _: u32| Ok(())),
+            error_sink: Box::new(|_: Error| {}),
+            target_buffer: Duration::from_millis(20),
+            drain_timeout: Duration::ZERO,
+            pending_frame: None,
+            clock: Box::new(clock),
+        };
+        let exit = driver::run(inputs).expect("driver exits cleanly");
+        let virtual_elapsed = *now.lock().unwrap() - start;
+        let disconnect_errors = std::mem::take(&mut *seen.lock().unwrap());
+        let events = events.lock().unwrap().clone();
+        WedgedRun {
+            exit,
+            virtual_elapsed,
+            disconnect_errors,
+            events,
+        }
+    }
+
+    /// Slack for the driver's own sleeps around the blocked write.
+    const LOOP_SLACK: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn wedged_lasercube_write_disconnects_within_the_bound() {
+        let run = run_wedged(Box::new(lasercube_write_timeout), |_| {});
+        assert_eq!(run.exit, SessionExit::Disconnected);
+        assert!(
+            run.virtual_elapsed <= lasercube_bound_30k() + LOOP_SLACK,
+            "took {:?}",
+            run.virtual_elapsed
+        );
+        assert_eq!(
+            run.events.iter().filter(|e| **e == "write").count(),
+            1,
+            "nothing re-sent after the timed-out write: {:?}",
+            run.events
+        );
+        assert_eq!(run.disconnect_errors.len(), 1);
+        let stall = run.disconnect_errors[0].stall().expect("a StallError");
+        assert_eq!(stall.kind(), StallKind::WriteTimeout);
+    }
+
+    #[test]
+    fn stop_requested_during_a_wedged_write_is_honoured_within_the_bound() {
+        let run = run_wedged(Box::new(lasercube_write_timeout), |c| {
+            c.stop().unwrap();
+        });
+        assert_eq!(run.exit, SessionExit::Stopped);
+        assert!(
+            run.virtual_elapsed <= lasercube_bound_30k() + LOOP_SLACK,
+            "took {:?}",
+            run.virtual_elapsed
+        );
+    }
+
+    #[test]
+    fn disarm_requested_during_a_wedged_write_goes_dark_within_the_bound() {
+        let run = run_wedged(Box::new(lasercube_write_timeout), |c| {
+            c.disarm().unwrap();
+        });
+        assert!(
+            run.virtual_elapsed <= lasercube_bound_30k() + LOOP_SLACK,
+            "took {:?}",
+            run.virtual_elapsed
+        );
+        let write = run.events.iter().position(|e| *e == "write").unwrap();
+        let dark = run.events.iter().position(|e| *e == "dark").unwrap();
+        assert!(dark > write, "device made dark when the bound tripped");
+        assert!(
+            !run.events[dark..].contains(&"open"),
+            "nothing may re-open output after the disarm: {:?}",
+            run.events
+        );
+        assert_eq!(run.events.iter().filter(|e| **e == "write").count(), 1);
+    }
+
+    /// Frame-swap backend that is never ready.
+    struct NeverReadyFrameSwap {
+        caps: DacCapabilities,
+        connected: bool,
+    }
+
+    impl DacBackend for NeverReadyFrameSwap {
+        fn dac_type(&self) -> DacType {
+            DacType::Custom("NeverReady".into())
+        }
+        fn caps(&self) -> &DacCapabilities {
+            &self.caps
+        }
+        fn connect(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn disconnect(&mut self) -> DacResult<()> {
+            self.connected = false;
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+        fn stop(&mut self) -> DacResult<()> {
+            Ok(())
+        }
+        fn set_shutter(&mut self, _open: bool) -> DacResult<()> {
+            Ok(())
+        }
+    }
+
+    impl FrameSwapBackend for NeverReadyFrameSwap {
+        fn frame_capacity(&self) -> usize {
+            4_095
+        }
+        fn is_ready_for_frame(&mut self) -> bool {
+            false
+        }
+        fn write_frame(&mut self, _pps: u32, _points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+            Ok(WriteOutcome::WouldBlock)
+        }
+    }
+
+    fn run_never_ready_frame_swap() -> Vec<Error> {
+        let clock = SharedVirtualClock {
+            now: Arc::new(Mutex::new(Instant::now())),
+            slept: Arc::new(Mutex::new(Duration::ZERO)),
+        };
+        let (tx, control_rx) = mpsc::channel::<ControlMsg>();
+        let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+        control.arm().unwrap();
+        let backend = BackendKind::FrameSwap(Box::new(NeverReadyFrameSwap {
+            caps: DacCapabilities {
+                pps_min: 7,
+                pps_max: 65_535,
+                max_points_per_chunk: 4_095,
+                output_model: OutputModel::UsbFrameSwap,
+            },
+            connected: true,
+        }));
+        let (policy, seen) = recording_policy();
+        let source: Box<dyn FrameContentSource> = Box::new(pipeline_with_frame(600));
+        let inputs = DriverInputs {
+            backend,
+            source: SourceOwned::Frame(source),
+            control,
+            control_rx,
+            metrics: FrameSessionMetrics::new(true),
+            reconnect_policy: Some(policy),
+            validator: Box::new(|_: &DacInfo, _: &BackendKind, _: u32| Ok(())),
+            error_sink: Box::new(|_: Error| {}),
+            target_buffer: Duration::from_millis(20),
+            drain_timeout: Duration::ZERO,
+            pending_frame: None,
+            clock: Box::new(clock),
+        };
+        let exit = driver::run(inputs).expect("driver exits cleanly");
+        assert_eq!(exit, SessionExit::Disconnected);
+        let errors = std::mem::take(&mut *seen.lock().unwrap());
+        errors
+    }
+
+    #[test]
+    fn on_disconnect_receives_distinguishable_triggering_errors() {
+        // Write timeout (LaserCube USB data endpoint stopped draining).
+        let timeout = run_wedged(Box::new(lasercube_write_timeout), |_| {}).disconnect_errors;
+        // Stall ceiling (frame-swap device never ready).
+        let stall = run_never_ready_frame_swap();
+        // Fatal USB error (cable pulled), as the LaserCube backend maps
+        // `rusb::Error::NoDevice`.
+        let fatal = run_wedged(
+            Box::new(|_| {
+                Error::disconnected(
+                    "USB device error: No such device (it may have been disconnected)",
+                )
+            }),
+            |_| {},
+        )
+        .disconnect_errors;
+
+        assert_eq!((timeout.len(), stall.len(), fatal.len()), (1, 1, 1));
+        let (timeout, stall, fatal) = (&timeout[0], &stall[0], &fatal[0]);
+
+        assert_eq!(
+            timeout.stall().map(|s| s.kind()),
+            Some(StallKind::WriteTimeout),
+            "{timeout}"
+        );
+        assert_eq!(
+            stall.stall().map(|s| s.kind()),
+            Some(StallKind::FrameReadyStall),
+            "{stall}"
+        );
+        assert!(
+            fatal.stall().is_none() && fatal.is_disconnected(),
+            "{fatal}"
+        );
+        assert!(
+            fatal.to_string().contains("No such device"),
+            "the real error text reaches on_disconnect, not a placeholder: {fatal}"
+        );
+        assert!(!timeout.is_disconnected() && !stall.is_disconnected());
+    }
+
     #[test]
     fn driver_run_paces_deterministically_under_virtual_clock() {
         const IDLE_STEPS: usize = 3;

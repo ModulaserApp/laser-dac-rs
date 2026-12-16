@@ -3,6 +3,7 @@
 use crate::backend::{DacBackend, FifoBackend, WriteOutcome};
 use crate::buffer_estimate::{BufferEstimator, SoftwareDecayEstimator};
 use crate::device::{DacCapabilities, DacType};
+use crate::error::StallKind;
 use crate::error::{Error, Result};
 use crate::point::LaserPoint;
 use crate::protocols::lasercube_usb::dac::Stream;
@@ -10,7 +11,7 @@ use crate::protocols::lasercube_usb::error::Error as UsbError;
 use crate::protocols::lasercube_usb::protocol::Sample as LaserCubeUsbSample;
 use crate::protocols::lasercube_usb::{rusb, DacController};
 use crate::protocols::usb_transfer::is_fatal_rusb;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// LaserCube USB DAC backend (LaserDock).
 pub struct LaserCubeUsbBackend {
@@ -81,6 +82,37 @@ fn classify_stream_error(err: &UsbError) -> StreamErrorClass {
         UsbError::DeviceNotOpened => StreamErrorClass::Fatal,
         _ => StreamErrorClass::Transient,
     }
+}
+
+/// Classify and map an error from a point write (`Stream::write_frame`).
+///
+/// A `Timeout` here means the device did not accept a transfer within its
+/// bound (`bound`, from `Stream::data_write_timeout`; a control timeout while
+/// setting the rate lands here too). Unlike a timeout on a lone control
+/// command, it is fatal: the device stopped draining, and the chunk being sent
+/// may have been partly accepted, so the ring state is unknown. Dropping the
+/// stream disables output and clears the ring (`Stream`'s `Drop`), and the
+/// chunk is never re-sent. It is reported as a [`StallKind::WriteTimeout`] so
+/// `on_disconnect` can tell it apart from a pulled cable.
+///
+/// Every other error keeps the [`classify_stream_error`] classification.
+fn map_write_error(err: UsbError, bound: Duration, pps: u32) -> (StreamErrorClass, Error) {
+    if matches!(err, UsbError::Usb(rusb::Error::Timeout)) {
+        return (
+            StreamErrorClass::Fatal,
+            Error::stalled(
+                StallKind::WriteTimeout,
+                bound,
+                format!("LaserCube USB did not accept samples (data-write bound {bound:?} at {pps} pps)"),
+            ),
+        );
+    }
+    let class = classify_stream_error(&err);
+    let mapped = match class {
+        StreamErrorClass::Fatal => Error::disconnected(format!("USB device error: {err}")),
+        StreamErrorClass::Transient => Error::backend(err),
+    };
+    (class, mapped)
 }
 
 /// Map an error from opening the USB stream into the public error type.
@@ -191,7 +223,17 @@ impl FifoBackend for LaserCubeUsbBackend {
                     .record_send(Instant::now(), n as u64, effective_pps);
                 Ok(WriteOutcome::Written)
             }
-            Err(e) => self.handle_stream_error(e),
+            Err(e) => {
+                let rate = stream.info().current_rate;
+                let bound =
+                    stream.data_write_timeout(stream.info().bulk_packet_sample_count as usize);
+                let (class, err) = map_write_error(e, bound, rate);
+                if class == StreamErrorClass::Fatal {
+                    // Drop runs `Stream::stop`: output off, then ring cleared.
+                    self.stream = None;
+                }
+                Err(err)
+            }
         }
     }
 
@@ -218,10 +260,12 @@ impl FifoBackend for LaserCubeUsbBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stream_error, map_open_error, StreamErrorClass};
+    use super::{classify_stream_error, map_open_error, map_write_error, StreamErrorClass};
     use crate::error::Error;
+    use crate::error::StallKind;
     use crate::protocols::lasercube_usb::error::Error as UsbError;
     use crate::protocols::lasercube_usb::rusb;
+    use std::time::Duration;
 
     #[test]
     fn classify_stream_error_covers_every_variant() {
@@ -260,5 +304,43 @@ mod tests {
         let err = map_open_error(UsbError::Usb(rusb::Error::Timeout));
         assert!(!err.is_permission_denied());
         assert!(matches!(err, Error::Backend(_)));
+    }
+
+    #[test]
+    fn write_timeout_is_fatal_and_reported_as_a_stall() {
+        let bound = Duration::from_millis(1055);
+        let (class, err) = map_write_error(UsbError::Usb(rusb::Error::Timeout), bound, 30_000);
+        assert_eq!(
+            class,
+            StreamErrorClass::Fatal,
+            "a timed-out data write leaves the ring in an unknown state: drop the stream"
+        );
+        let stall = err.stall().expect("write timeout is a StallError");
+        assert_eq!(stall.kind(), StallKind::WriteTimeout);
+        assert_eq!(stall.waited(), bound);
+    }
+
+    #[test]
+    fn fatal_usb_write_error_stays_a_plain_disconnect() {
+        let (class, err) = map_write_error(
+            UsbError::Usb(rusb::Error::NoDevice),
+            Duration::from_secs(1),
+            30_000,
+        );
+        assert_eq!(class, StreamErrorClass::Fatal);
+        assert!(err.is_disconnected());
+        assert!(err.stall().is_none(), "a pulled cable is not a stall");
+    }
+
+    #[test]
+    fn transient_write_error_is_unchanged() {
+        let (class, err) = map_write_error(
+            UsbError::Usb(rusb::Error::Busy),
+            Duration::from_secs(1),
+            30_000,
+        );
+        assert_eq!(class, StreamErrorClass::Transient);
+        assert!(matches!(err, Error::Backend(_)));
+        assert!(err.stall().is_none());
     }
 }

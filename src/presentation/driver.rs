@@ -214,7 +214,11 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
         }
 
         if !inputs.backend.is_connected() {
-            match reconnect(inputs, &mut *adapter, &mut state) {
+            // The backend dropped its connection outside any call that
+            // returned an error (e.g. Helios closing the handle after repeated
+            // status-poll failures), so there is no richer cause to report.
+            let cause = Error::disconnected("backend reported not connected");
+            match reconnect(inputs, &mut *adapter, &mut state, cause) {
                 Ok(()) => continue,
                 Err(exit) => return Ok(exit),
             }
@@ -229,27 +233,34 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
                 &mut state.shutter_state,
             ));
         }
-        if matches!(
-            handle_shutter_transition(
-                &inputs.control,
-                &mut state.handled_state,
-                &mut state.shutter_state,
-                &mut inputs.backend,
-                &mut inputs.source,
-                &mut *adapter,
-                pps,
-            ),
-            TransitionOutcome::Disconnected
+        if let TransitionOutcome::Disconnected(cause) = handle_shutter_transition(
+            &inputs.control,
+            &mut state.handled_state,
+            &mut state.shutter_state,
+            &mut inputs.backend,
+            &mut inputs.source,
+            &mut *adapter,
+            pps,
         ) {
-            match reconnect(inputs, &mut *adapter, &mut state) {
+            match reconnect(inputs, &mut *adapter, &mut state, cause) {
                 Ok(()) => continue,
                 Err(exit) => return Ok(exit),
             }
         }
         let is_armed = inputs.control.is_armed();
 
+        // The last error this step reported. Adapters report the error that
+        // ends a connection through the sink just before returning
+        // `Disconnected`; a copy is kept so `on_disconnect` receives it too
+        // (the sink consumes the original).
+        let mut step_error: Option<Error> = None;
         let outcome = {
             let source = inputs.source.as_kind();
+            let user_sink = &mut inputs.error_sink;
+            let mut sink = |e: Error| {
+                step_error = Some(e.duplicate());
+                user_sink(e);
+            };
             let mut ctx = LoopCtx {
                 backend: &mut inputs.backend,
                 source,
@@ -257,7 +268,7 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
                 control_rx: &inputs.control_rx,
                 metrics: &inputs.metrics,
                 shutter_open: &mut state.shutter_state,
-                error_sink: &mut inputs.error_sink,
+                error_sink: &mut sink,
                 target_buffer: inputs.target_buffer,
                 pps,
                 is_armed,
@@ -274,10 +285,15 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
                     &mut state.shutter_state,
                 ))
             }
-            StepOutcome::Disconnected => match reconnect(inputs, &mut *adapter, &mut state) {
-                Ok(()) => continue,
-                Err(exit) => return Ok(exit),
-            },
+            StepOutcome::Disconnected => {
+                let cause = step_error.unwrap_or_else(|| {
+                    Error::disconnected("backend disconnected (no error reported)")
+                });
+                match reconnect(inputs, &mut *adapter, &mut state, cause) {
+                    Ok(()) => continue,
+                    Err(exit) => return Ok(exit),
+                }
+            }
         }
 
         if inputs.source.is_ended() {
@@ -327,10 +343,13 @@ impl Default for LoopState {
     }
 }
 
+/// Replace a lost backend. `cause` is the error that ended the connection; it
+/// is passed to the user's `on_disconnect` callback.
 fn reconnect(
     inputs: &mut DriverInputs,
     adapter: &mut dyn OutputModelAdapter,
     state: &mut LoopState,
+    cause: Error,
 ) -> std::result::Result<(), SessionExit> {
     let expected_frame_swap = inputs.source.is_frame();
     let DriverInputs {
@@ -348,6 +367,7 @@ fn reconnect(
     metrics.set_connected(false);
     let (info, mut new_backend) = reconnect_backend_with_retry(
         policy,
+        &cause,
         state.last_reconnect_at,
         || control.is_stop_requested(),
         |info, new_backend| {
@@ -409,10 +429,12 @@ fn reconnect(
 
 /// Handle arm/disarm shutter transitions, mutating source-side state via the
 /// `ContentSource` lifecycle methods.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum TransitionOutcome {
     Continue,
-    Disconnected,
+    /// The transition failed in a way that dropped the connection; carries
+    /// the error that caused it.
+    Disconnected(Error),
 }
 
 fn command_close(backend: &mut BackendKind, shutter_state: &mut ShutterState, force: bool) {
@@ -462,7 +484,7 @@ fn handle_shutter_transition(
                 log::error!("reset_device_buffer on arm failed; disconnecting safely: {e}");
                 command_close(backend, shutter_state, true);
                 let _ = backend.disconnect();
-                return TransitionOutcome::Disconnected;
+                return TransitionOutcome::Disconnected(e);
             }
             *handled_state = desired;
         }
@@ -845,7 +867,12 @@ mod lifecycle_tests {
         let mut adapter = Adapter;
         let mut state = LoopState::default();
 
-        let result = reconnect(&mut inputs, &mut adapter, &mut state);
+        let result = reconnect(
+            &mut inputs,
+            &mut adapter,
+            &mut state,
+            Error::disconnected("test"),
+        );
 
         assert_eq!(result, Err(SessionExit::IncompatibleDevice));
         assert_eq!(inputs.control.pps(), 50_000);
@@ -1064,7 +1091,12 @@ mod lifecycle_tests {
             &mut adapter,
             30_000,
         );
-        assert_eq!(outcome, super::TransitionOutcome::Disconnected);
+        match outcome {
+            super::TransitionOutcome::Disconnected(e) => {
+                assert!(e.to_string().contains("reset failed"), "cause kept: {e}")
+            }
+            other => panic!("expected Disconnected, got {other:?}"),
+        }
         assert!(!events.lock().unwrap().contains(&"open"));
         assert_eq!(shutter, ShutterState::Closed);
     }

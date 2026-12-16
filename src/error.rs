@@ -2,6 +2,7 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::time::Duration;
 
 // =============================================================================
 // Streaming Error
@@ -119,6 +120,50 @@ impl Error {
     pub fn is_stopped(&self) -> bool {
         matches!(self, Error::Stopped)
     }
+
+    /// Create a stall error (see [`StallError`]), wrapped as a backend error.
+    pub(crate) fn stalled(kind: StallKind, waited: Duration, detail: impl Into<String>) -> Self {
+        Error::Backend(Box::new(StallError::new(kind, waited, detail)))
+    }
+
+    /// The [`StallError`] inside this error, if a bounded wait in the session
+    /// gave up on the device (write timeout or frame-swap stall ceiling).
+    ///
+    /// Returns `None` for every other error, including a transport-reported
+    /// [`Error::Disconnected`].
+    pub fn stall(&self) -> Option<&StallError> {
+        match self {
+            Error::Backend(e) => e.downcast_ref::<StallError>(),
+            _ => None,
+        }
+    }
+
+    /// A copy of this error for a second consumer.
+    ///
+    /// `Error` is not `Clone` because [`Error::Backend`] boxes an arbitrary
+    /// error. The driver hands the original to the error sink (the stream's
+    /// `on_error`) and this copy to `on_disconnect`. Every variant is copied
+    /// exactly except an unknown boxed backend error, which keeps its message
+    /// but loses its concrete type. [`StallError`] and `std::io::Error` keep
+    /// their type, so [`Error::stall`] still works on the copy.
+    pub(crate) fn duplicate(&self) -> Error {
+        match self {
+            Error::WouldBlock => Error::WouldBlock,
+            Error::Stopped => Error::Stopped,
+            Error::Disconnected(m) => Error::Disconnected(m.clone()),
+            Error::PermissionDenied(m) => Error::PermissionDenied(m.clone()),
+            Error::InvalidConfig(m) => Error::InvalidConfig(m.clone()),
+            Error::Backend(e) => {
+                if let Some(stall) = e.downcast_ref::<StallError>() {
+                    Error::Backend(Box::new(stall.clone()))
+                } else if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                    Error::Backend(Box::new(std::io::Error::new(io.kind(), io.to_string())))
+                } else {
+                    Error::Backend(Box::new(DetachedError(e.to_string())))
+                }
+            }
+        }
+    }
 }
 
 impl From<std::io::Error> for Error {
@@ -130,6 +175,95 @@ impl From<std::io::Error> for Error {
         }
     }
 }
+
+// =============================================================================
+// Stall classification
+// =============================================================================
+
+/// Which bounded wait gave up on a device that never reported itself gone.
+///
+/// Carried by [`StallError`]. Lets an application tell a wedged device apart
+/// from a pulled cable (an [`Error::Disconnected`] from the transport) when it
+/// classifies the error passed to
+/// [`ReconnectConfig::on_disconnect`](crate::ReconnectConfig::on_disconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StallKind {
+    /// A blocking transport write did not complete within its bound (for
+    /// example the LaserCube USB data endpoint stopped accepting samples).
+    WriteTimeout,
+    /// A frame-swap device kept answering "not ready" (or `WouldBlock`) for
+    /// longer than the stall ceiling derived from the frames it was playing.
+    FrameReadyStall,
+}
+
+impl fmt::Display for StallKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StallKind::WriteTimeout => f.write_str("write timed out"),
+            StallKind::FrameReadyStall => f.write_str("frame-swap device stalled"),
+        }
+    }
+}
+
+/// A bounded wait inside the session gave up, so the session treated the
+/// device as disconnected.
+///
+/// Reported wrapped in [`Error::Backend`]; use [`Error::stall`] to get at it.
+/// The device was still enumerated/reachable, so this is distinct from an
+/// [`Error::Disconnected`] raised by the transport itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallError {
+    kind: StallKind,
+    waited: Duration,
+    detail: String,
+}
+
+impl StallError {
+    pub(crate) fn new(kind: StallKind, waited: Duration, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            waited,
+            detail: detail.into(),
+        }
+    }
+
+    /// Which bounded wait tripped.
+    pub fn kind(&self) -> StallKind {
+        self.kind
+    }
+
+    /// How long the session waited before giving up (the bound that tripped).
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+
+    /// Human-readable context (device, rate, frame size, ...).
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for StallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} after {:?}: {}", self.kind, self.waited, self.detail)
+    }
+}
+
+impl StdError for StallError {}
+
+/// Message-only stand-in for a boxed backend error that cannot be cloned.
+/// Used by [`Error::duplicate`] so the copy keeps the original's text.
+#[derive(Debug)]
+struct DetachedError(String);
+
+impl fmt::Display for DetachedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for DetachedError {}
 
 /// Result type for streaming operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -162,5 +296,47 @@ mod tests {
             msg.contains("udev"),
             "linux message names the udev fix: {msg}"
         );
+    }
+
+    #[test]
+    fn stall_error_is_reachable_and_distinct_from_disconnected() {
+        let err = Error::stalled(
+            StallKind::WriteTimeout,
+            Duration::from_millis(1500),
+            "lasercube usb data write",
+        );
+        let stall = err.stall().expect("stall accessor finds the StallError");
+        assert_eq!(stall.kind(), StallKind::WriteTimeout);
+        assert_eq!(stall.waited(), Duration::from_millis(1500));
+        assert!(!err.is_disconnected());
+        assert!(err.to_string().contains("write timed out"));
+        assert!(Error::disconnected("USB device error").stall().is_none());
+    }
+
+    #[test]
+    fn duplicate_preserves_variant_message_and_stall_kind() {
+        let stall = Error::stalled(StallKind::FrameReadyStall, Duration::from_secs(3), "x");
+        let copy = stall.duplicate();
+        assert_eq!(copy.stall(), stall.stall());
+
+        let gone = Error::disconnected("USB device error: No such device");
+        let copy = gone.duplicate();
+        assert!(copy.is_disconnected());
+        assert_eq!(copy.to_string(), gone.to_string());
+
+        let io = Error::backend(std::io::Error::new(std::io::ErrorKind::TimedOut, "t"));
+        let copy = io.duplicate();
+        assert_eq!(copy.to_string(), io.to_string());
+
+        #[derive(Debug)]
+        struct Opaque;
+        impl fmt::Display for Opaque {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("opaque failure")
+            }
+        }
+        impl StdError for Opaque {}
+        let opaque = Error::backend(Opaque);
+        assert_eq!(opaque.duplicate().to_string(), opaque.to_string());
     }
 }
