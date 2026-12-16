@@ -37,13 +37,20 @@ fn frame_play_time(points: usize, pps: u32, caps: &DacCapabilities) -> Duration 
     Duration::from_secs_f64(points as f64 / pps.clamp(lo, hi) as f64)
 }
 
+/// Frames a device may still be working through when it refuses a new one:
+/// the one playing plus two queued behind it. Helios holds one fewer; the
+/// extra slot covers external `FrameSwapBackend`s (such as ShowNET) that
+/// queue one deeper, whose depth the crate cannot see.
+const TRACKED_FRAMES: usize = 3;
+
 pub(crate) struct UsbFrameSwapAdapter {
     write_pending: bool,
     /// Consecutive transient write errors on the current cached frame.
     transient_retries: u32,
-    /// Play time of the last two frames written, newest last. Kept across
+    /// Play time of the last [`TRACKED_FRAMES`] frames written, newest last.
+    /// `None` for a slot this adapter has not filled yet. Kept across
     /// reconnects and arm/disarm: the device may still be playing them.
-    recent_play: [Option<Duration>; 2],
+    recent_play: [Option<Duration>; TRACKED_FRAMES],
     /// When the current wait for "ready" (or for a `WouldBlock` write to
     /// clear) began: the last successful write, or the first unsuccessful
     /// poll since. `None` while the device is making progress.
@@ -55,7 +62,7 @@ impl UsbFrameSwapAdapter {
         Self {
             write_pending: false,
             transient_retries: 0,
-            recent_play: [None, None],
+            recent_play: [None; TRACKED_FRAMES],
             waiting_since: None,
         }
     }
@@ -63,24 +70,29 @@ impl UsbFrameSwapAdapter {
     /// Longest time the device may legitimately refuse a new frame.
     ///
     /// After frame N is written, a double-buffered device (Helios) becomes
-    /// ready again when it starts playing N, i.e. when frame N-1 ends; that
-    /// wait is at most the play time of N-1. We allow the play time of *both*
-    /// N-1 and N, so a backend that queues one frame deeper (external
-    /// `FrameSwapBackend`s such as ShowNET, whose depth the crate cannot see)
-    /// is also covered, plus [`FRAME_STALL_MARGIN`]. A frame's play time uses
-    /// the rate it was written at, so a PPS change between frames is covered.
+    /// ready again when it starts playing N, i.e. when frame N-1 ends. A
+    /// backend that queues one frame deeper is instead blocked until N-2
+    /// ends, and N-2 can be far longer than the frames after it. So the
+    /// ceiling is the play time of all [`TRACKED_FRAMES`] most recent frames
+    /// plus [`FRAME_STALL_MARGIN`]. A frame's play time uses the rate it was
+    /// written at, so a PPS change between frames is covered.
     ///
-    /// Example: two 4095-point Helios frames at 7 pps play 585 s each, so the
-    /// ceiling is ~1172 s; the same frames at 30 kpps give ~2.27 s.
+    /// A slot this adapter has not filled yet stands for a frame it knows
+    /// nothing about: the device may still be playing one from before this
+    /// session (Helios does not stop on open), and accepting our first frame
+    /// does not mean that one has ended. Each such slot counts as a
+    /// full-capacity frame at the current rate. Its real rate is unknowable;
+    /// a frame left behind at a much lower rate can still trip the ceiling.
     ///
-    /// Before this adapter has written anything, the device may still be
-    /// playing a frame we know nothing about (Helios does not stop on open).
-    /// We assume one full-capacity frame at the current rate.
+    /// Example: three 4095-point Helios frames at 7 pps play 585 s each, so
+    /// the ceiling is ~1757 s; the same frames at 30 kpps give ~2.41 s.
     fn stall_ceiling(&self, caps: &DacCapabilities, frame_capacity: usize, pps: u32) -> Duration {
-        let busy = match self.recent_play {
-            [None, None] => frame_play_time(frame_capacity, pps, caps),
-            [a, b] => a.unwrap_or_default() + b.unwrap_or_default(),
-        };
+        let unknown = frame_play_time(frame_capacity, pps, caps);
+        let busy: Duration = self
+            .recent_play
+            .iter()
+            .map(|play| play.unwrap_or(unknown))
+            .sum();
         busy + FRAME_STALL_MARGIN
     }
 
@@ -184,10 +196,9 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
                 source.commit_written(n, ctx.is_armed);
                 self.write_pending = false;
                 self.transient_retries = 0;
-                self.recent_play = [
-                    self.recent_play[1],
-                    Some(frame_play_time(n, ctx.pps, ctx.backend.caps())),
-                ];
+                self.recent_play.rotate_left(1);
+                self.recent_play[TRACKED_FRAMES - 1] =
+                    Some(frame_play_time(n, ctx.pps, ctx.backend.caps()));
                 // The stall clock restarts at each accepted frame.
                 self.waiting_since = Some(ctx.clock.now());
                 if ctx.pps > 0 && n > 0 {
@@ -973,6 +984,48 @@ mod tests {
     }
 
     #[test]
+    fn long_frame_two_writes_back_is_still_covered() {
+        // A backend that queues one frame deeper than Helios is blocked by the
+        // frame written two writes ago. A is long (4000 points at 1 kpps = 4 s);
+        // B and C are short (0.1 s each at 40 kpps).
+        let mut h = StallHarness::new(4_000, 1_000);
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        h.pps = 40_000;
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert_eq!(h.writes.lock().unwrap().len(), 3);
+
+        h.ready.store(false, Ordering::SeqCst);
+        let (_, disconnected) = h.run_until_disconnect(Duration::from_secs(4));
+
+        assert!(
+            !disconnected,
+            "not-ready while the long frame plays out is legitimate: {:?}",
+            h.errors
+        );
+    }
+
+    #[test]
+    fn unknown_frame_from_before_connect_is_covered_after_the_first_write() {
+        // The device was ready, so the first frame is accepted while a frame
+        // from before this session (up to full capacity) is still playing.
+        const PPS: u32 = 1_000;
+        let unknown_frame = Duration::from_secs_f64(4_095.0 / PPS as f64);
+        let mut h = StallHarness::new(100, PPS);
+        assert!(matches!(h.step(), StepOutcome::Continue));
+        assert_eq!(h.writes.lock().unwrap().len(), 1);
+
+        h.ready.store(false, Ordering::SeqCst);
+        let (_, disconnected) = h.run_until_disconnect(unknown_frame);
+
+        assert!(
+            !disconnected,
+            "not-ready while an earlier frame plays out is legitimate: {:?}",
+            h.errors
+        );
+    }
+
+    #[test]
     fn dense_frame_at_low_pps_still_has_a_ceiling() {
         const POINTS: usize = 4_095;
         const PPS: u32 = 7;
@@ -990,8 +1043,10 @@ mod tests {
             since_write >= play,
             "must not trip before the frame plays out ({since_write:?} < {play:?})"
         );
+        // One written frame plus two unfilled slots, each a full-capacity
+        // frame at this rate.
         assert!(
-            since_write <= play * 2 + Duration::from_secs(3),
+            since_write <= play * 3 + Duration::from_secs(3),
             "ceiling must stay near the derived bound, took {since_write:?}"
         );
         assert_frame_ready_stall(&h.errors);

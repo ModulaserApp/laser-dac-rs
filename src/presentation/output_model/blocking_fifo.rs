@@ -129,8 +129,10 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 // Never re-send a chunk whose write failed. A bounded blocking
                 // write that timed out may have been partly accepted, so a
                 // retry would duplicate the accepted points or tear the chunk.
-                // The backend has already made the device dark (LaserCube USB
-                // drops its stream: output off, ring cleared).
+                // The backend has already tried to make the device dark
+                // (LaserCube USB drops its stream, which sends output-off and
+                // ring-clear). That is best effort: those commands can time
+                // out on a wedged device and their result is not checked.
                 source.discard_cached();
                 self.has_retain = false;
                 if !e.is_disconnected() {

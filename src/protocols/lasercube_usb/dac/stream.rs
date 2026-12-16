@@ -409,13 +409,16 @@ impl<H: UsbEndpoints> Stream<H> {
     ///
     /// Blocks until the device accepts the data (natural backpressure), but at
     /// most `timeout`. A transfer the device does not accept in time returns
-    /// `Usb(Timeout)`; one it accepted only partly before the timeout comes back
-    /// from libusb as a short write and is reported as `Usb(Io)`.
+    /// `Usb(Timeout)`, whether or not part of it went through.
     fn send_data_to_endpoint(handle: &H, data: &[u8], timeout: Duration) -> Result<()> {
         let transferred = handle.write_bulk(ENDPOINT_DATA_OUT, data, timeout)?;
 
         if transferred != data.len() {
-            return Err(Error::Usb(rusb::Error::Io));
+            // rusb returns `Ok(short count)` only when libusb timed out (or was
+            // interrupted) after part of the transfer was accepted. That is
+            // the same wedged device as a plain `Timeout`; reporting it as
+            // `Io` would classify it as a pulled cable.
+            return Err(Error::Usb(rusb::Error::Timeout));
         }
 
         Ok(())
@@ -651,12 +654,15 @@ mod tests {
     }
 
     #[test]
-    fn send_samples_short_write_is_io_error() {
+    fn send_samples_partly_accepted_transfer_is_a_timeout() {
+        // rusb reports a transfer that timed out after part of it went through
+        // as `Ok(short count)`. It is the same wedged device as a plain
+        // `Timeout`, so it must not be reported as an I/O (cable) failure.
         let (mut stream, fake) = init_stream(info_with(64, 0, 0));
         fake.inner.lock().unwrap().short_data_write = Some(4);
         assert!(matches!(
             stream.send_samples(&[sample_at(0, 0)]),
-            Err(Error::Usb(rusb::Error::Io))
+            Err(Error::Usb(rusb::Error::Timeout))
         ));
     }
 
