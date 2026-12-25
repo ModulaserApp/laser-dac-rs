@@ -29,6 +29,8 @@
 pub mod backend;
 pub mod dac;
 mod discovery;
+#[cfg(all(test, feature = "testutils"))]
+mod discovery_tests;
 pub mod error;
 pub mod protocol;
 
@@ -42,7 +44,7 @@ use protocol::{
     IDNCMD_SERVICEMAP_RESPONSE, IDNMSK_PKTFLAGS_GROUP, IDN_PORT,
 };
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
@@ -208,53 +210,11 @@ impl ServerScanner {
                 next_burst += 1;
             }
 
-            let mut received_any = false;
-
-            // Poll each per-interface endpoint
-            for endpoint in &self.endpoints {
-                let mut buf = [0u8; 1500];
-                match endpoint.socket.recv_from(&mut buf) {
-                    Ok((len, src_addr)) => {
-                        if let Some((response, src_addr)) =
-                            Self::process_scan_response(&buf[..len], &src_addr)
-                        {
-                            Self::record_server(
-                                &mut servers,
-                                &mut addr_to_unit,
-                                response,
-                                src_addr,
-                            );
-                        }
-                        received_any = true;
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::TimedOut =>
-                    {
-                        // No data on this socket
-                    }
-                    Err(_) => {}
+            let received_any = self.poll_sockets(|data, src_addr| {
+                if let Some((response, src_addr)) = Self::process_scan_response(data, &src_addr) {
+                    Self::record_server(&mut servers, &mut addr_to_unit, response, src_addr);
                 }
-            }
-
-            // Poll unicast/fallback socket
-            match self.unicast_socket.recv_from(&mut self.buffer) {
-                Ok((len, src_addr)) => {
-                    if let Some((response, src_addr)) =
-                        Self::process_scan_response(&self.buffer[..len], &src_addr)
-                    {
-                        Self::record_server(&mut servers, &mut addr_to_unit, response, src_addr);
-                    }
-                    received_any = true;
-                }
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    // No data
-                }
-                Err(_) => {}
-            }
+            });
 
             if !received_any {
                 std::thread::sleep(Duration::from_millis(5));
@@ -273,6 +233,113 @@ impl ServerScanner {
 
         debug!("IDN: scan complete, found {} servers", servers.len());
         Ok(servers.into_values().collect())
+    }
+
+    /// Look for one server, returning as soon as it has answered both the scan
+    /// request and a service-map query.
+    ///
+    /// `candidate` judges a server by its scan response, before its services
+    /// are known. `found` judges it with its services. With `address`, only
+    /// that address is asked instead of the whole network.
+    ///
+    /// Service maps are requested while scan responses keep coming in, so a
+    /// candidate that stays silent or turns out to be the wrong one cannot hide
+    /// another. When the window closes without a match, the candidates get the
+    /// same patient query as in [`scan`](Self::scan), so nothing `scan` would
+    /// find is missed and an absent server takes no longer.
+    fn find(
+        &mut self,
+        timeout: Duration,
+        address: Option<SocketAddr>,
+        candidate: impl Fn(&ServerInfo) -> bool,
+        found: impl Fn(&ServerInfo) -> bool,
+    ) -> io::Result<Option<ServerInfo>> {
+        let start = Instant::now();
+
+        let mut servers: HashMap<[u8; 16], ServerInfo> = HashMap::new();
+        let mut addr_to_unit: HashMap<SocketAddr, [u8; 16]> = HashMap::new();
+        let mut requested_by_sequence: HashMap<u16, [u8; 16]> = HashMap::new();
+        let mut asked_this_burst: HashSet<[u8; 16]> = HashSet::new();
+
+        let burst_interval = timeout / SCAN_BURSTS.max(1);
+        let mut next_burst: u32 = 1;
+        self.send_scan(address)?;
+        self.unicast_socket.set_nonblocking(true)?;
+
+        let mut hit = None;
+        while hit.is_none() && start.elapsed() < timeout {
+            if next_burst < SCAN_BURSTS && start.elapsed() >= burst_interval * next_burst {
+                let _ = self.send_scan(address);
+                next_burst += 1;
+                asked_this_burst.clear();
+            }
+
+            let received_any = self.poll_sockets(|data, src_addr| {
+                if let Some((response, src_addr)) = Self::process_scan_response(data, &src_addr) {
+                    Self::record_server(&mut servers, &mut addr_to_unit, response, src_addr);
+                } else if let Some((sequence, relays, services)) = parse_service_map(data) {
+                    let server = requested_by_sequence
+                        .get(&sequence)
+                        .and_then(|unit_id| servers.get_mut(unit_id));
+                    if let Some(server) = server {
+                        server.relays = relays;
+                        server.services = services;
+                        if hit.is_none() && found(server) {
+                            hit = Some(server.clone());
+                        }
+                    }
+                }
+            });
+
+            for server in servers.values().filter(|s| candidate(s)) {
+                if let Some(&addr) = server.addresses.first() {
+                    if asked_this_burst.insert(server.unit_id) {
+                        if let Ok(sequence) = self.request_service_map(addr) {
+                            requested_by_sequence.insert(sequence, server.unit_id);
+                        }
+                    }
+                }
+            }
+
+            if !received_any {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        self.unicast_socket.set_nonblocking(false)?;
+        if hit.is_some() {
+            return Ok(hit);
+        }
+
+        for mut server in servers.into_values().filter(|s| candidate(s)) {
+            if let Some(&addr) = server.addresses.first() {
+                if self.query_service_map(&mut server, addr).is_ok() && found(&server) {
+                    return Ok(Some(server));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read at most one datagram from each socket. Returns whether any arrived.
+    fn poll_sockets(&self, mut handle: impl FnMut(&[u8], SocketAddr)) -> bool {
+        let mut received_any = false;
+        let mut buf = [0u8; 1500];
+        let interface_sockets = self.endpoints.iter().map(|e| &e.socket);
+        for socket in interface_sockets.chain([&self.unicast_socket]) {
+            if let Ok((len, src_addr)) = socket.recv_from(&mut buf) {
+                handle(&buf[..len], src_addr);
+                received_any = true;
+            }
+        }
+        received_any
+    }
+
+    fn send_scan(&mut self, address: Option<SocketAddr>) -> io::Result<()> {
+        match address {
+            Some(addr) => self.send_scan_to(addr),
+            None => self.send_broadcast_scan(),
+        }
     }
 
     /// Record a scan response into the servers map.
@@ -379,15 +446,7 @@ impl ServerScanner {
         for attempt in 0..SERVICEMAP_ATTEMPTS {
             self.drain_unicast_socket();
 
-            let seq = self.next_sequence();
-            let header = PacketHeader {
-                command: IDNCMD_SERVICEMAP_REQUEST,
-                flags: self.client_group,
-                sequence: seq,
-            };
-            let mut packet = Vec::with_capacity(PacketHeader::SIZE_BYTES);
-            packet.write_bytes(header)?;
-            self.unicast_socket.send_to(&packet, addr)?;
+            let seq = self.request_service_map(addr)?;
 
             match self.recv_service_map(seq) {
                 Ok((relays, services)) => {
@@ -406,6 +465,20 @@ impl ServerScanner {
         }
 
         Err(last_err)
+    }
+
+    /// Send a service-map request and return its sequence number.
+    fn request_service_map(&mut self, addr: SocketAddr) -> io::Result<u16> {
+        let seq = self.next_sequence();
+        let header = PacketHeader {
+            command: IDNCMD_SERVICEMAP_REQUEST,
+            flags: self.client_group,
+            sequence: seq,
+        };
+        let mut packet = Vec::with_capacity(PacketHeader::SIZE_BYTES);
+        packet.write_bytes(header)?;
+        self.unicast_socket.send_to(&packet, addr)?;
+        Ok(seq)
     }
 
     /// Receive the service-map response matching `expected_seq`, discarding
@@ -440,40 +513,11 @@ impl ServerScanner {
                 Err(e) => return Err(e),
             };
 
-            if len < PacketHeader::SIZE_BYTES + ServiceMapResponseHeader::SIZE_BYTES {
-                continue;
+            if let Some((sequence, relays, services)) = parse_service_map(&self.buffer[..len]) {
+                if sequence == expected_seq {
+                    return Ok((relays, services));
+                }
             }
-
-            let mut cursor = &self.buffer[..len];
-            let header: PacketHeader = match cursor.read_bytes() {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            if header.command != IDNCMD_SERVICEMAP_RESPONSE || header.sequence != expected_seq {
-                continue;
-            }
-
-            let map_header: ServiceMapResponseHeader = cursor.read_bytes()?;
-            let header_extra = (map_header.struct_size as usize)
-                .saturating_sub(ServiceMapResponseHeader::SIZE_BYTES);
-            if header_extra > 0 && cursor.len() >= header_extra {
-                cursor = &cursor[header_extra..];
-            }
-
-            let entry_size = map_header.entry_size as usize;
-            let relays = parse_service_map_entries(
-                &mut cursor,
-                map_header.relay_entry_count,
-                entry_size,
-                RelayInfo::from_entry,
-            )?;
-            let services = parse_service_map_entries(
-                &mut cursor,
-                map_header.service_entry_count,
-                entry_size,
-                ServiceInfo::from_entry,
-            )?;
-            return Ok((relays, services));
         }
     }
 
@@ -602,6 +646,40 @@ impl ServerScanner {
         self.unicast_socket.send_to(&packet, addr)?;
         Ok(())
     }
+}
+
+/// Parse a service-map response into its sequence number, relays and services.
+/// `None` for any other packet.
+fn parse_service_map(data: &[u8]) -> Option<(u16, Vec<RelayInfo>, Vec<ServiceInfo>)> {
+    let mut cursor = data;
+    let header: PacketHeader = cursor.read_bytes().ok()?;
+    if header.command != IDNCMD_SERVICEMAP_RESPONSE {
+        return None;
+    }
+
+    let map_header: ServiceMapResponseHeader = cursor.read_bytes().ok()?;
+    let header_extra =
+        (map_header.struct_size as usize).saturating_sub(ServiceMapResponseHeader::SIZE_BYTES);
+    if header_extra > 0 && cursor.len() >= header_extra {
+        cursor = &cursor[header_extra..];
+    }
+
+    let entry_size = map_header.entry_size as usize;
+    let relays = parse_service_map_entries(
+        &mut cursor,
+        map_header.relay_entry_count,
+        entry_size,
+        RelayInfo::from_entry,
+    )
+    .ok()?;
+    let services = parse_service_map_entries(
+        &mut cursor,
+        map_header.service_entry_count,
+        entry_size,
+        ServiceInfo::from_entry,
+    )
+    .ok()?;
+    Some((header.sequence, relays, services))
 }
 
 /// Parse a sequence of service map entries from a cursor, advancing it past each entry.

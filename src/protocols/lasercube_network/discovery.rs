@@ -469,29 +469,11 @@ impl Discoverer for LaserCubeNetworkDiscoverer {
     }
 
     fn scan(&mut self) -> Vec<DiscoveredDevice> {
-        let Ok(mut discovery) = discover_dacs() else {
-            return Vec::new();
-        };
-        if discovery.set_timeout(Some(self.timeout)).is_err() {
-            return Vec::new();
-        }
+        self.discover(None)
+    }
 
-        let mut out = Vec::new();
-        for _ in 0..10 {
-            let addressed = match discovery.next_device() {
-                Ok(d) => d,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
-                Err(_) => continue,
-            };
-            let ip = addressed.source_addr.ip();
-            let caps = super::capabilities_for_status(addressed.profile, &addressed.status);
-            let info = build_device_info(&addressed.status, ip);
-            out.push(
-                DiscoveredDevice::new(info, Box::new(ConnectData { addressed })).with_caps(caps),
-            );
-        }
-        out
+    fn scan_for(&mut self, id: &str) -> Vec<DiscoveredDevice> {
+        self.discover(Some(id))
     }
 
     fn connect(&mut self, opaque: Box<dyn Any + Send>) -> Result<BackendKind> {
@@ -500,6 +482,41 @@ impl Discoverer for LaserCubeNetworkDiscoverer {
             data.addressed.clone(),
         )))
     }
+}
+
+impl LaserCubeNetworkDiscoverer {
+    fn discover(&self, wanted: Option<&str>) -> Vec<DiscoveredDevice> {
+        let Ok(mut discovery) = discover_dacs() else {
+            return Vec::new();
+        };
+        if discovery.set_timeout(Some(self.timeout)).is_err() {
+            return Vec::new();
+        }
+        collect(&mut discovery, wanted)
+    }
+}
+
+/// Read replies until they stop coming, or until the device that answers to
+/// `wanted` has been heard.
+fn collect(discovery: &mut DiscoverDacs, wanted: Option<&str>) -> Vec<DiscoveredDevice> {
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        let addressed = match discovery.next_device() {
+            Ok(d) => d,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+            Err(_) => continue,
+        };
+        let ip = addressed.source_addr.ip();
+        let caps = super::capabilities_for_status(addressed.profile, &addressed.status);
+        let info = build_device_info(&addressed.status, ip);
+        let found = wanted.is_some_and(|id| info.answers_to(id));
+        out.push(DiscoveredDevice::new(info, Box::new(ConnectData { addressed })).with_caps(caps));
+        if found {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -619,6 +636,48 @@ mod tests {
             addressed.profile.connection_type,
             ConnectionType::WifiServer
         );
+    }
+
+    #[test]
+    fn collect_stops_at_the_wanted_device() {
+        const UNREAD: &[u8] = b"still queued";
+
+        for id in [
+            "lasercube-network:010203040506",
+            "lasercube-network:127.0.0.1",
+        ] {
+            let (main, device, main_addr) = loopback_pair();
+            let mut packet = full_info_packet("Ultra Mk2", 1);
+            packet[26..32].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+            device.send_to(&[0x77, 0x00], main_addr).unwrap();
+            device.send_to(&packet, main_addr).unwrap();
+            device.send_to(UNREAD, main_addr).unwrap();
+
+            let mut discovery = DiscoverDacs::for_test(main);
+            let devices = collect(&mut discovery, Some(id));
+
+            assert_eq!(devices.len(), 1);
+            assert!(devices[0].info().answers_to(id));
+            assert_eq!(devices[0].name(), "Ultra Mk2 127.0.0.1");
+            // Reading on until the replies stop would have consumed this.
+            let mut buf = [0u8; 64];
+            let (len, _) = discovery.socket.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], UNREAD);
+        }
+    }
+
+    #[test]
+    fn collect_reads_every_reply_when_the_device_is_absent() {
+        let (main, device, main_addr) = loopback_pair();
+        device
+            .send_to(&full_info_packet("Other", 1), main_addr)
+            .unwrap();
+
+        let mut discovery = DiscoverDacs::for_test(main);
+        let devices = collect(&mut discovery, Some("lasercube-network:absent"));
+
+        assert_eq!(devices.len(), 1);
+        assert!(!devices[0].info().answers_to("lasercube-network:absent"));
     }
 
     #[test]

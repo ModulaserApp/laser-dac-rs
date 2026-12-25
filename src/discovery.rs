@@ -69,6 +69,21 @@ pub trait Discoverer: Send {
     /// populated by the implementer.
     fn scan(&mut self) -> Vec<DiscoveredDevice>;
 
+    /// Locate the one device that answers to `id`, its `stable_id` or one of
+    /// its [`legacy_ids`](DiscoveredDeviceInfo::legacy_ids).
+    ///
+    /// Opening and reconnecting by id use this instead of [`scan`](Self::scan).
+    /// The default runs a full scan. Override it when a scan waits out a fixed
+    /// window, to return as soon as the device has answered.
+    ///
+    /// The result may hold other devices too, and holds no match when the
+    /// device is not reachable. The match must be the same as `scan` would
+    /// return, and an absent device must not take longer than `scan`.
+    fn scan_for(&mut self, id: &str) -> Vec<DiscoveredDevice> {
+        let _ = id;
+        self.scan()
+    }
+
     /// Open a connection to a previously-scanned device.
     ///
     /// `opaque` is the connect-time data the discoverer attached to the
@@ -273,6 +288,11 @@ impl DiscoveredDeviceInfo {
     pub fn stable_id(&self) -> &str {
         &self.stable_id
     }
+
+    /// Whether `id` is this device's stable id or one of its legacy ids.
+    pub(crate) fn answers_to(&self, id: &str) -> bool {
+        self.stable_id == id || self.legacy_ids.iter().any(|l| l == id)
+    }
 }
 
 impl PartialEq for DiscoveredDeviceInfo {
@@ -443,7 +463,11 @@ impl DacDiscovery {
     }
 
     fn scan_one(&mut self, idx: usize) -> Vec<DiscoveredDevice> {
-        let mut devices = self.discoverers[idx].scan();
+        let devices = self.discoverers[idx].scan();
+        Self::tag(devices, idx)
+    }
+
+    fn tag(mut devices: Vec<DiscoveredDevice>, idx: usize) -> Vec<DiscoveredDevice> {
         for device in &mut devices {
             device.discoverer_index = Some(idx);
         }
@@ -494,7 +518,7 @@ impl DacDiscovery {
     /// Scan for a device by stable ID, connect, and return a `Dac`.
     ///
     /// When the ID carries a protocol prefix (`prefix:rest`), only that
-    /// protocol's discoverer is scanned. If the prefix matches no registered
+    /// protocol's discoverer is asked, through [`Discoverer::scan_for`]. If the prefix matches no registered
     /// discoverer, the call fails fast without scanning. A prefix-less id
     /// falls back to scanning every registered discoverer.
     ///
@@ -512,7 +536,7 @@ impl DacDiscovery {
             .iter()
             .position(|d| d.prefix() == id_prefix);
         let discovered = match (matching, has_prefix) {
-            (Some(idx), _) => self.scan_one(idx),
+            (Some(idx), _) => Self::tag(self.discoverers[idx].scan_for(id), idx),
             (None, true) => {
                 return Err(Error::disconnected(format!(
                     "DAC not found: {} (no discoverer registered for prefix {:?})",
@@ -524,7 +548,7 @@ impl DacDiscovery {
 
         let device = discovered
             .into_iter()
-            .find(|d| d.info.stable_id == id || d.info.legacy_ids.iter().any(|l| l == id))
+            .find(|d| d.info.answers_to(id))
             .ok_or_else(|| Error::disconnected(format!("DAC not found: {}", id)))?;
 
         self.open_discovered(device)
@@ -880,6 +904,54 @@ mod tests {
 
         // Neither primary nor legacy — must not resolve.
         assert!(discovery.open_by_id("mockdac:nope").is_err());
+    }
+
+    struct TargetedDiscoverer {
+        inner: MockDiscoverer,
+        asked_for: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Discoverer for TargetedDiscoverer {
+        fn dac_type(&self) -> DacType {
+            self.inner.dac_type()
+        }
+
+        fn prefix(&self) -> &str {
+            self.inner.prefix()
+        }
+
+        fn scan(&mut self) -> Vec<DiscoveredDevice> {
+            panic!("opening by id must not run a full scan when scan_for is implemented");
+        }
+
+        fn scan_for(&mut self, id: &str) -> Vec<DiscoveredDevice> {
+            self.asked_for.lock().unwrap().push(id.to_string());
+            self.inner.scan()
+        }
+
+        fn connect(&mut self, opaque: Box<dyn Any + Send>) -> Result<BackendKind> {
+            self.inner.connect(opaque)
+        }
+    }
+
+    #[test]
+    fn open_by_id_asks_the_matching_discoverer_for_that_device() {
+        let asked_for = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let other = MockDiscoverer::new(vec![(1, None)]).with_prefix("other");
+        let other_scans = other.scan_count.clone();
+
+        let mut discovery = DacDiscovery::new(EnabledDacTypes::none());
+        discovery.register(Box::new(other));
+        discovery.register(Box::new(TargetedDiscoverer {
+            inner: MockDiscoverer::new(vec![(6, None), (7, None)]),
+            asked_for: asked_for.clone(),
+        }));
+
+        let dac = discovery.open_by_id("mockdac:7").unwrap();
+
+        assert_eq!(dac.id(), "mockdac:7");
+        assert_eq!(*asked_for.lock().unwrap(), ["mockdac:7"]);
+        assert_eq!(other_scans.load(Ordering::SeqCst), 0);
     }
 
     #[test]

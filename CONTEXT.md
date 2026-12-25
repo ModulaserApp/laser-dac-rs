@@ -47,6 +47,7 @@ A protocol-owned object that locates [DACs](#dac) of one [DacType](#dac) on the 
 
 A `Discoverer` is responsible for:
 - enumerating reachable DACs of its type (`scan`),
+- locating one DAC by [stable_id](#stable_id) (`scan_for`), which may return as soon as that DAC answers and falls back to `scan`,
 - formatting [stable_id](#stable_id) values for them,
 - accepting opaque per-device data back at connect time and producing a [Backend](#backend).
 

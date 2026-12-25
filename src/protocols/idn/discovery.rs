@@ -9,9 +9,7 @@ use crate::backend::{BackendKind, IdnBackend, Result};
 use crate::device::DacType;
 use crate::discovery::{downcast_connect_data, DiscoveredDevice, DiscoveredDeviceInfo, Discoverer};
 use crate::protocols::idn::dac::{ServerInfo, ServiceInfo};
-use crate::protocols::idn::scan_for_servers;
-#[cfg(feature = "testutils")]
-use crate::protocols::idn::ServerScanner;
+use crate::protocols::idn::{scan_for_servers, ServerScanner};
 
 const PREFIX: &str = "idn";
 
@@ -46,6 +44,12 @@ impl IdnDiscoverer {
             scan_addresses: addresses,
             ..Self::new()
         }
+    }
+
+    #[cfg(all(test, feature = "testutils"))]
+    pub(super) fn with_scan_timeout(mut self, timeout: Duration) -> Self {
+        self.scan_timeout = timeout;
+        self
     }
 
     /// Scan a single address. Only available with the `testutils` feature.
@@ -87,6 +91,24 @@ fn format_stable_id(unit_id: &[u8; 16], service_id: u8) -> String {
     format!("{}:{}:{}", PREFIX, unit_id_hex(unit_id), service_id)
 }
 
+/// The pre-0.13 id: hostname only.
+fn format_legacy_id(hostname: &str) -> String {
+    format!("{}:{}", PREFIX, hostname)
+}
+
+/// Whether one of this server's services could have `id`. Its services need
+/// not be known yet.
+fn may_have_id(server: &ServerInfo, id: &str) -> bool {
+    id == format_legacy_id(&server.hostname)
+        || id.starts_with(&format!("{}:{}:", PREFIX, unit_id_hex(&server.unit_id)))
+}
+
+fn has_id(server: &ServerInfo, id: &str) -> bool {
+    servers_to_devices(vec![server.clone()])
+        .iter()
+        .any(|device| device.info().answers_to(id))
+}
+
 fn servers_to_devices(servers: Vec<ServerInfo>) -> Vec<DiscoveredDevice> {
     let mut devices = Vec::new();
     for server in servers {
@@ -121,7 +143,7 @@ fn servers_to_devices(servers: Vec<ServerInfo>) -> Vec<DiscoveredDevice> {
             // multi-service server maps several new ids to one legacy id;
             // `open_by_id` takes the first match, preserving old behavior.
             let mut info = DiscoveredDeviceInfo::new(DacType::Idn, stable_id, name)
-                .with_legacy_id(format!("{}:{}", PREFIX, hostname))
+                .with_legacy_id(format_legacy_id(&hostname))
                 .with_hostname(hostname.clone());
             if let Some(ip) = ip_address {
                 info = info.with_ip(ip);
@@ -167,6 +189,34 @@ impl Discoverer for IdnDiscoverer {
             return Vec::new();
         };
         servers_to_devices(servers)
+    }
+
+    fn scan_for(&mut self, id: &str) -> Vec<DiscoveredDevice> {
+        let Ok(mut scanner) = ServerScanner::new(0) else {
+            return Vec::new();
+        };
+        let mut find = |address| {
+            scanner
+                .find(
+                    self.scan_timeout,
+                    address,
+                    |server| may_have_id(server, id),
+                    |server| has_id(server, id),
+                )
+                .ok()
+                .flatten()
+        };
+
+        #[cfg(feature = "testutils")]
+        if !self.scan_addresses.is_empty() {
+            let server = self
+                .scan_addresses
+                .iter()
+                .find_map(|addr| find(Some(*addr)));
+            return servers_to_devices(server.into_iter().collect());
+        }
+
+        servers_to_devices(find(None).into_iter().collect())
     }
 
     fn connect(&mut self, opaque: Box<dyn Any + Send>) -> Result<BackendKind> {
