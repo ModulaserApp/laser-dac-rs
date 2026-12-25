@@ -375,3 +375,63 @@ fn address_restricted_search_tries_each_address_in_order() {
     assert!(first.scans() >= 1);
     assert_eq!(third.scans(), 0);
 }
+
+/// Pseudo-random networks: shared unit ids and hostnames, any mix of services,
+/// garbage before answers. Every id must resolve as a full scan resolves it.
+#[test]
+fn random_networks_resolve_like_a_full_scan() {
+    const WINDOW: Duration = Duration::from_millis(400);
+
+    fn check(seed: u64) {
+        let mut state = seed;
+        let mut pick_below = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let hostnames = ["left", "right", "factory"];
+        let units: Vec<Unit> = (0..1 + pick_below(5))
+            .map(|_| {
+                let mut unit = Unit::new(
+                    [0xa0 + pick_below(4) as u8; 16],
+                    hostnames[pick_below(3) as usize],
+                );
+                unit.services = (1..=pick_below(4) as u8)
+                    .map(|id| (id, [LASER, DMX][pick_below(2) as usize], "Out"))
+                    .collect();
+                unit.garbage_first = pick_below(2) == 0;
+                unit
+            })
+            .collect();
+        let label = format!("seed {seed}");
+        let network = Network::start(units);
+
+        let full = network.discoverer(WINDOW).scan();
+        let mut ids: Vec<String> = hostnames.iter().map(|h| format!("idn:{h}")).collect();
+        ids.extend(full.iter().map(|d| d.info().stable_id().to_string()));
+        ids.push(id([0xa0; 16], 4));
+
+        for wanted in ids {
+            let found = pick(network.discoverer(WINDOW).scan_for(&wanted), &wanted);
+            // A hostname can match several servers; a full scan picks any.
+            let expected = full.iter().filter(|d| d.info().answers_to(&wanted));
+            match found {
+                None => assert_eq!(expected.count(), 0, "{label}: missed {wanted}"),
+                Some(found) => assert!(
+                    expected
+                        .map(|d| format!("{:?}", d.info()))
+                        .any(|info| info == format!("{:?}", found.info())),
+                    "{label}: {wanted} gave {:?}, not in the full scan",
+                    found.info()
+                ),
+            }
+        }
+    }
+
+    thread::scope(|scope| {
+        for worker in 0..8 {
+            scope.spawn(move || (0..2).for_each(|n| check(worker * 2 + n)));
+        }
+    });
+}

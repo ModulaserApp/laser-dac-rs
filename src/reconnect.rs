@@ -41,7 +41,7 @@ impl ReconnectTarget {
         } else {
             DacDiscovery::new(EnabledDacTypes::all())
         };
-        discovery.open_by_id(&self.device_id)
+        discovery.reopen_by_id(&self.device_id)
     }
 }
 
@@ -479,6 +479,9 @@ mod tests {
                 "Recon Mock Device",
             );
             vec![DiscoveredDevice::new(info, Box::new(()))]
+        }
+        fn scan_for(&mut self, _id: &str) -> Vec<DiscoveredDevice> {
+            panic!("automatic reconnection must run the full scan");
         }
         fn connect(&mut self, _opaque: Box<dyn std::any::Any + Send>) -> Result<BackendKind> {
             self.connect_count.fetch_add(1, Ordering::SeqCst);
