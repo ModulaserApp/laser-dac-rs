@@ -55,17 +55,17 @@ impl PreciseWait {
         spin_window: Duration::from_micros(50),
         sleep_slice: Duration::from_micros(500),
     };
-    const POLLING: Self = Self {
+    pub(crate) const POLLING: Self = Self {
         spin_window: Duration::from_micros(500),
         sleep_slice: Duration::from_millis(1),
     };
 
-    /// Polling stays where sleeping is not shown to be as punctual. On a single
-    /// core shared with other work, a sleeping thread got the core back later.
-    /// Windows before 10 1803 rounds sleeps up to its system tick, and macOS
-    /// may coalesce timers.
+    /// Polling stays where sleeping is not shown to be as punctual. With few
+    /// cores shared with other work, a sleeping thread can get a core back
+    /// later. Windows before 10 1803 rounds sleeps up to its system tick, and
+    /// macOS may coalesce timers.
     pub(crate) fn for_system(cores: usize) -> Self {
-        if cfg!(target_os = "linux") && cores > 1 {
+        if cfg!(target_os = "linux") && cores >= 4 {
             Self::SLEEPING
         } else {
             Self::POLLING
@@ -214,17 +214,21 @@ impl<'a> LoopCtx<'a> {
 
     /// High-precision sleep until `deadline` (UDP-timed pacing).
     ///
-    /// Sleeps in slices and polls the last stretch, as [`Clock::precise_wait`]
-    /// says. A late return does not add up: `UdpTimedAdapter` advances its
-    /// deadline by the chunk duration, not from the time this returned.
+    /// Sleeps in slices and polls the last stretch, as `wait` says. A late
+    /// return does not add up: `UdpTimedAdapter` advances its deadline by the
+    /// chunk duration, not from the time this returned.
     ///
     /// `UdpTimedAdapter` takes its deadlines from `Instant::now()`, so a
     /// virtual clock reaches them only once it has caught up with real time.
-    pub fn sleep_until_precise(&mut self, deadline: Instant) -> Result<(), StepOutcome> {
+    pub fn sleep_until_precise(
+        &mut self,
+        deadline: Instant,
+        wait: PreciseWait,
+    ) -> Result<(), StepOutcome> {
         let PreciseWait {
             spin_window,
             sleep_slice,
-        } = self.clock.precise_wait();
+        } = wait;
 
         loop {
             let now = self.clock.now();
