@@ -5,7 +5,7 @@
 //! adapter owns the variable parts: pacing wait, slice production, write,
 //! and post-write bookkeeping.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::BackendKind;
@@ -37,6 +37,42 @@ pub(crate) enum ControlAction {
     Stop,
 }
 
+/// How [`LoopCtx::sleep_until_precise`] approaches a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreciseWait {
+    /// The last stretch before the deadline, polled instead of slept.
+    pub spin_window: Duration,
+    /// Longest sleep between two control checks.
+    pub sleep_slice: Duration,
+}
+
+impl PreciseWait {
+    /// Linux ends a normal thread's sleep about 50 us late (the default timer
+    /// slack), so stopping 50 us early lands on the deadline with almost no
+    /// polling. Polling also notices a disarm at once; the shorter slice makes
+    /// up for that.
+    const SLEEPING: Self = Self {
+        spin_window: Duration::from_micros(50),
+        sleep_slice: Duration::from_micros(500),
+    };
+    const POLLING: Self = Self {
+        spin_window: Duration::from_micros(500),
+        sleep_slice: Duration::from_millis(1),
+    };
+
+    /// Polling stays where sleeping is not shown to be as punctual. On a single
+    /// core shared with other work, a sleeping thread got the core back later.
+    /// Windows before 10 1803 rounds sleeps up to its system tick, and macOS
+    /// may coalesce timers.
+    pub(crate) fn for_system(cores: usize) -> Self {
+        if cfg!(target_os = "linux") && cores > 1 {
+            Self::SLEEPING
+        } else {
+            Self::POLLING
+        }
+    }
+}
+
 /// Injectable time source for the driver loop's pacing sleeps.
 ///
 /// Production uses [`SystemClock`], a zero-overhead pass-through to `std`, so
@@ -52,6 +88,13 @@ pub(crate) enum ControlAction {
 pub(crate) trait Clock: Send {
     fn now(&self) -> Instant;
     fn sleep(&self, dur: Duration);
+    /// A virtual clock never oversleeps, and polling would not advance it.
+    fn precise_wait(&self) -> PreciseWait {
+        PreciseWait {
+            spin_window: Duration::ZERO,
+            ..PreciseWait::SLEEPING
+        }
+    }
 }
 
 /// Real wall clock: `Instant::now()` + `thread::sleep`. The production clock.
@@ -65,6 +108,13 @@ impl Clock for SystemClock {
     #[inline]
     fn sleep(&self, dur: Duration) {
         std::thread::sleep(dur);
+    }
+    fn precise_wait(&self) -> PreciseWait {
+        // Counting the cores reads cgroup files, too slow for every chunk.
+        static WAIT: OnceLock<PreciseWait> = OnceLock::new();
+        *WAIT.get_or_init(|| {
+            PreciseWait::for_system(std::thread::available_parallelism().map_or(1, usize::from))
+        })
     }
 }
 
@@ -164,22 +214,17 @@ impl<'a> LoopCtx<'a> {
 
     /// High-precision sleep until `deadline` (UDP-timed pacing).
     ///
-    /// WARNING — do NOT drive this method with a virtual [`Clock`]. Its
-    /// `deadline` is sourced from real wall-clock time (`Instant::now()` in
-    /// `UdpTimedAdapter::next_send`), so it is only coherent when
-    /// `self.clock.now()` is also real wall-clock time (i.e. [`SystemClock`]).
-    /// Under a [`FakeClock`] whose `now` only advances on `sleep`, the final
-    /// sub-threshold approach falls into the busy-wait branch below, which spins
-    /// `thread::yield_now()` *without advancing the clock* — so `clock.now()`
-    /// never reaches the real `deadline` and the loop hangs forever. Tests that
-    /// inject a virtual clock into `driver::run` must therefore exercise a
-    /// pacing path that never calls this (e.g. the `BlockingFifo` model, which
-    /// paces only through the clock-driven `sleep_*` helpers). Making UDP-timed
-    /// pacing virtual-clock-safe would require sourcing `deadline` from
-    /// `clock.now()` too — a deliberately separate, larger change.
+    /// Sleeps in slices and polls the last stretch, as [`Clock::precise_wait`]
+    /// says. A late return does not add up: `UdpTimedAdapter` advances its
+    /// deadline by the chunk duration, not from the time this returned.
+    ///
+    /// `UdpTimedAdapter` takes its deadlines from `Instant::now()`, so a
+    /// virtual clock reaches them only once it has caught up with real time.
     pub fn sleep_until_precise(&mut self, deadline: Instant) -> Result<(), StepOutcome> {
-        const BUSY_WAIT_THRESHOLD: Duration = Duration::from_micros(500);
-        const SLEEP_SLICE: Duration = Duration::from_millis(1);
+        let PreciseWait {
+            spin_window,
+            sleep_slice,
+        } = self.clock.precise_wait();
 
         loop {
             let now = self.clock.now();
@@ -188,16 +233,9 @@ impl<'a> LoopCtx<'a> {
             }
 
             let remaining = deadline.duration_since(now);
-            if remaining > BUSY_WAIT_THRESHOLD {
-                let slice = remaining
-                    .saturating_sub(BUSY_WAIT_THRESHOLD)
-                    .min(SLEEP_SLICE);
-                self.clock.sleep(slice);
+            if remaining > spin_window {
+                self.clock.sleep((remaining - spin_window).min(sleep_slice));
             } else {
-                // Busy-wait for sub-threshold precision. NOTE: this does not
-                // touch `self.clock`, so it only makes progress against a real
-                // wall clock. See the method doc: never drive this with a
-                // virtual clock — `now` would never reach `deadline`.
                 std::thread::yield_now();
             }
             self.metrics.mark_loop_activity();

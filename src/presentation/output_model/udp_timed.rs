@@ -168,7 +168,8 @@ mod tests {
     use crate::presentation::content_source::{ContentSourceKind, FifoContentSource};
     use crate::presentation::engine::PresentationEngine;
     use crate::presentation::output_model::{
-        LoopCtx, OutputModelAdapter, StepOutcome, SystemClock,
+        Clock, FakeClock, LoopCtx, OutputModelAdapter, PreciseWait, ShutterState, StepOutcome,
+        SystemClock,
     };
     use crate::presentation::session::FrameSessionMetrics;
     use crate::presentation::slice_pipeline::SlicePipeline;
@@ -515,6 +516,170 @@ mod tests {
                     expected,
                     "pps={pps} max={max}: expected {expected}-point slice"
                 );
+            }
+        }
+    }
+
+    fn precise_sleep(
+        clock: &dyn Clock,
+        control: &SessionControl,
+        control_rx: &mpsc::Receiver<ControlMsg>,
+        shutter: &mut ShutterState,
+        deadline: std::time::Instant,
+    ) -> Result<(), StepOutcome> {
+        let mut backend = BackendKind::Fifo(Box::new(FakeFifo {
+            caps: DacCapabilities {
+                pps_min: 1_000,
+                pps_max: 100_000,
+                max_points_per_chunk: 179,
+                output_model: OutputModel::UdpTimed,
+            },
+            next_outcomes: Arc::new(Mutex::new(Vec::new())),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            estimator: SoftwareDecayEstimator::new(),
+        }));
+        let mut pipeline = SlicePipeline::new(
+            PresentationEngine::new(Box::new(|_, _, _| TransitionPlan::Transition(Vec::new()))),
+            std::time::Duration::ZERO,
+            None,
+            IdlePolicy::Blank,
+            0,
+        );
+        LoopCtx {
+            backend: &mut backend,
+            source: ContentSourceKind::Fifo(&mut pipeline as &mut dyn FifoContentSource),
+            control,
+            control_rx,
+            metrics: &FrameSessionMetrics::new(true),
+            shutter_open: shutter,
+            error_sink: &mut |_| {},
+            target_buffer: std::time::Duration::from_millis(20),
+            pps: 30_000,
+            is_armed: true,
+            clock,
+        }
+        .sleep_until_precise(deadline)
+    }
+
+    /// With a core to spare, Linux must sleep nearly the whole wait. Everything
+    /// else keeps polling the last 500 us. Each clock read takes 1 us of virtual
+    /// time, so the reads add up to the time polled.
+    #[test]
+    fn waiting_for_a_chunk_polls_only_where_sleeping_is_not_punctual() {
+        use std::time::Duration;
+
+        struct PollCostClock {
+            cores: usize,
+            clock: FakeClock,
+            polled: Mutex<Duration>,
+        }
+        impl Clock for PollCostClock {
+            fn now(&self) -> std::time::Instant {
+                *self.polled.lock().unwrap() += Duration::from_micros(1);
+                self.clock.now() + *self.polled.lock().unwrap()
+            }
+            fn sleep(&self, dur: Duration) {
+                self.clock.sleep(dur);
+            }
+            fn precise_wait(&self) -> PreciseWait {
+                PreciseWait::for_system(self.cores)
+            }
+        }
+
+        let polled_with = |cores| {
+            let clock = PollCostClock {
+                cores,
+                clock: FakeClock::new(),
+                polled: Mutex::new(Duration::ZERO),
+            };
+            let (tx, rx) = mpsc::channel();
+            let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+            let deadline = clock.now() + Duration::from_millis(6);
+            let result = precise_sleep(&clock, &control, &rx, &mut ShutterState::Closed, deadline);
+            assert!(result.is_ok());
+            assert!(clock.now() >= deadline, "must not send early");
+            let polled = *clock.polled.lock().unwrap();
+            polled
+        };
+
+        let one_core = polled_with(1);
+        assert!(one_core >= Duration::from_micros(490), "{one_core:?}");
+        for cores in [2, 32] {
+            let polled = polled_with(cores);
+            if cfg!(target_os = "linux") {
+                assert!(polled <= Duration::from_micros(100), "{polled:?}");
+            } else {
+                assert_eq!(polled, one_core);
+            }
+        }
+    }
+
+    /// Disarm and stop must be noticed within one slice, also when they arrive
+    /// in the last stretch before the deadline.
+    #[test]
+    fn disarm_and_stop_are_noticed_within_one_slice_of_the_wait() {
+        use std::time::Duration;
+
+        struct ActAt<'a> {
+            clock: FakeClock,
+            at: std::time::Instant,
+            act: &'a (dyn Fn() + Sync),
+        }
+        impl Clock for ActAt<'_> {
+            fn now(&self) -> std::time::Instant {
+                self.clock.now()
+            }
+            fn sleep(&self, dur: Duration) {
+                let before = self.clock.now();
+                self.clock.sleep(dur);
+                if before < self.at && self.clock.now() >= self.at {
+                    (self.act)();
+                }
+            }
+        }
+
+        for at_us in [100, 2_500, 4_999, 5_600, 5_990] {
+            for stop in [false, true] {
+                let (tx, rx) = mpsc::channel();
+                let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+                control.arm().unwrap();
+                while rx.try_recv().is_ok() {}
+                let act = || {
+                    if stop {
+                        control.stop().unwrap();
+                    } else {
+                        control.disarm().unwrap();
+                    }
+                };
+                let clock = FakeClock::new();
+                let start = clock.now();
+                let at = start + Duration::from_micros(at_us);
+                let clock = ActAt {
+                    clock,
+                    at,
+                    act: &act,
+                };
+                let mut shutter = ShutterState::Open;
+
+                let result = precise_sleep(
+                    &clock,
+                    &control,
+                    &rx,
+                    &mut shutter,
+                    start + Duration::from_millis(6),
+                );
+
+                let reaction = clock.now() - at;
+                assert!(
+                    reaction <= clock.precise_wait().sleep_slice,
+                    "stop={stop} at {at_us} us took {reaction:?}"
+                );
+                if stop {
+                    assert!(matches!(result, Err(StepOutcome::Stopped)));
+                } else {
+                    assert!(matches!(result, Err(StepOutcome::StateChanged)));
+                    assert_eq!(shutter, ShutterState::Closed);
+                }
             }
         }
     }
