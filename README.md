@@ -268,6 +268,11 @@ session.send_frame(Frame::new(vec![
 ]));
 ```
 
+A session that was armed when the device dropped out resumes output by itself.
+Every reconnect attempt runs a full scan of the protocol first, so output never
+resumes sooner than that scan takes. `open_device` stops at the wanted device
+and is quicker, but the session you start from it is disarmed.
+
 ## Streaming API (Advanced)
 
 The streaming API uses buffer-driven timing: your callback is invoked when the

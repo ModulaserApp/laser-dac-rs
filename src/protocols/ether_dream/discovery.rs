@@ -9,7 +9,7 @@ use crate::device::DacType;
 use crate::discovery::{downcast_connect_data, DiscoveredDevice, DiscoveredDeviceInfo, Discoverer};
 use crate::protocols::ether_dream::backend::caps_for;
 use crate::protocols::ether_dream::protocol::DacBroadcast;
-use crate::protocols::ether_dream::recv_dac_broadcasts;
+use crate::protocols::ether_dream::{recv_dac_broadcasts, RecvDacBroadcasts};
 
 const PREFIX: &str = "etherdream";
 
@@ -67,6 +67,21 @@ impl Discoverer for EtherDreamDiscoverer {
     }
 
     fn scan(&mut self) -> Vec<DiscoveredDevice> {
+        self.listen(None)
+    }
+
+    fn scan_for(&mut self, id: &str) -> Vec<DiscoveredDevice> {
+        self.listen(Some(id))
+    }
+
+    fn connect(&mut self, opaque: Box<dyn Any + Send>) -> Result<BackendKind> {
+        let data = downcast_connect_data::<ConnectData>(opaque, "EtherDream")?;
+        BackendKind::fifo(Box::new(EtherDreamBackend::new(data.broadcast, data.ip)))
+    }
+}
+
+impl EtherDreamDiscoverer {
+    fn listen(&self, wanted: Option<&str>) -> Vec<DiscoveredDevice> {
         let mut rx = match recv_dac_broadcasts() {
             Ok(rx) => rx,
             Err(e) => {
@@ -81,48 +96,73 @@ impl Discoverer for EtherDreamDiscoverer {
             return Vec::new();
         }
 
-        let mut discovered = Vec::new();
-        let mut seen_macs = std::collections::HashSet::new();
+        collect(&mut rx, Instant::now() + self.timeout, wanted)
+    }
+}
 
-        // Keep reading datagrams until the scan window closes; each DAC
-        // broadcasts ~once per second, so a fixed small cap could miss devices.
-        let deadline = Instant::now() + self.timeout;
-        while Instant::now() < deadline {
-            let (broadcast, source_addr) = match rx.next_broadcast() {
-                Ok(b) => b,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    // No datagram this interval; keep polling until the deadline.
-                    continue;
-                }
-                Err(e) => {
-                    // A malformed/short datagram shouldn't abort the whole scan.
-                    log::warn!("Ether Dream discovery: recv error: {e}");
-                    continue;
-                }
-            };
+/// Read broadcasts until `deadline`, or until the device with the id `wanted`
+/// has been heard.
+fn collect(
+    rx: &mut RecvDacBroadcasts,
+    deadline: Instant,
+    wanted: Option<&str>,
+) -> Vec<DiscoveredDevice> {
+    let mut discovered = Vec::new();
+    let mut seen_macs = std::collections::HashSet::new();
 
-            if !seen_macs.insert(broadcast.mac_address) {
+    // Keep reading datagrams until the scan window closes; each DAC
+    // broadcasts ~once per second, so a fixed small cap could miss devices.
+    while Instant::now() < deadline {
+        let (broadcast, source_addr) = match rx.next_broadcast() {
+            Ok(b) => b,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // No datagram this interval; keep polling until the deadline.
                 continue;
             }
-            discovered.push(discovered_device(broadcast, source_addr.ip()));
-        }
-        discovered
-    }
+            Err(e) => {
+                // A malformed/short datagram shouldn't abort the whole scan.
+                log::warn!("Ether Dream discovery: recv error: {e}");
+                continue;
+            }
+        };
 
-    fn connect(&mut self, opaque: Box<dyn Any + Send>) -> Result<BackendKind> {
-        let data = downcast_connect_data::<ConnectData>(opaque, "EtherDream")?;
-        BackendKind::fifo(Box::new(EtherDreamBackend::new(data.broadcast, data.ip)))
+        if !seen_macs.insert(broadcast.mac_address) {
+            continue;
+        }
+        let device = discovered_device(broadcast, source_addr.ip());
+        let found = wanted.is_some_and(|id| device.info().answers_to(id));
+        discovered.push(device);
+        if found {
+            break;
+        }
     }
+    discovered
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::ether_dream::protocol::DacStatus;
+
+    fn idle_status() -> DacStatus {
+        DacStatus {
+            protocol: 0,
+            light_engine_state: 0,
+            playback_state: 0,
+            source: 0,
+            light_engine_flags: 0,
+            playback_flags: 0,
+            source_flags: 0,
+            buffer_fullness: 0,
+            point_rate: 0,
+            point_count: 0,
+        }
+    }
 
     #[test]
     fn etherdream_stable_id_uses_mac() {
@@ -138,6 +178,60 @@ mod tests {
         assert_eq!(info.stable_id(), "etherdream:01:23:45:67:89:ab");
     }
 
+    #[test]
+    fn collect_stops_at_the_wanted_device() {
+        use crate::protocols::ether_dream::protocol::{SizeBytes, WriteBytes};
+        use crate::protocols::ether_dream::FirmwareProfile;
+        use std::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(socket.local_addr().unwrap()).unwrap();
+        let mut rx = RecvDacBroadcasts {
+            udp_socket: socket,
+            buffer: [0; RecvDacBroadcasts::BUFFER_LEN],
+        };
+        rx.set_timeout(Some(Duration::from_millis(20))).unwrap();
+
+        let send = |last_mac_byte: u8| {
+            let broadcast = DacBroadcast {
+                mac_address: [2, 0, 0, 0, 0, last_mac_byte],
+                hw_revision: 2,
+                sw_revision: 2,
+                buffer_capacity: FirmwareProfile::ed2_r331().buffer_capacity,
+                max_point_rate: 50_000,
+                dac_status: idle_status(),
+            };
+            let mut packet = Vec::with_capacity(DacBroadcast::SIZE_BYTES);
+            packet.write_bytes(broadcast).unwrap();
+            sender.send(&packet).unwrap();
+        };
+        let send_all = || {
+            sender.send(&[2, 0, 0]).unwrap();
+            (1..=4).for_each(send);
+        };
+        let macs = |devices: Vec<DiscoveredDevice>| -> Vec<u8> {
+            devices
+                .iter()
+                .map(|d| d.info().mac_address.unwrap()[5])
+                .collect()
+        };
+
+        send_all();
+        let far = Instant::now() + Duration::from_secs(10);
+        let found = collect(&mut rx, far, Some("etherdream:02:00:00:00:00:03"));
+        assert_eq!(found[2].caps().max_points_per_chunk, 3899);
+        assert_eq!(found[2].info().ip_address, Some([127, 0, 0, 1].into()));
+        assert_eq!(macs(found), [1, 2, 3]);
+
+        // An absent device uses the whole window, like a full scan.
+        send_all();
+        let near = Instant::now() + Duration::from_millis(500);
+        let rest = collect(&mut rx, near, Some("etherdream:02:00:00:00:00:09"));
+        assert_eq!(macs(rest), [4, 1, 2, 3]);
+        assert!(Instant::now() >= near);
+    }
+
     /// Regression: scan results reported the 1799-point default instead of
     /// the capacity and rate the DAC advertised.
     #[test]
@@ -148,18 +242,7 @@ mod tests {
             sw_revision: 2,
             buffer_capacity: 3899,
             max_point_rate: 50_000,
-            dac_status: crate::protocols::ether_dream::protocol::DacStatus {
-                protocol: 0,
-                light_engine_state: 0,
-                playback_state: 0,
-                source: 0,
-                light_engine_flags: 0,
-                playback_flags: 0,
-                source_flags: 0,
-                buffer_fullness: 0,
-                point_rate: 0,
-                point_count: 0,
-            },
+            dac_status: idle_status(),
         };
         let ip: IpAddr = "192.168.1.100".parse().unwrap();
         let device = discovered_device(broadcast, ip);
