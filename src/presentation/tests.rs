@@ -4567,10 +4567,9 @@ fn test_color_delay_line_shifts_stream_by_delay_regardless_of_chunking() {
 // Realizes the injectable-`Clock` seam end-to-end: drives the shared
 // `driver::run` loop with a virtual clock so its pacing sleeps advance
 // deterministically with zero wall-clock delay. Targets a `BlockingFifo`
-// backend on purpose — its pacing goes only through the clock-driven
-// `sleep_*` helpers, never `sleep_until_precise`, whose busy-wait branch
-// consults a real-`Instant` deadline and would hang under a virtual clock
-// (see the WARNING on `LoopCtx::sleep_until_precise`).
+// backend on purpose: its pacing goes only through the clock-driven
+// `sleep_*` helpers, never `sleep_until_precise`, whose deadlines come from
+// the real `Instant::now()`.
 // =========================================================================
 mod driver_run_virtual_clock {
     use std::cell::Cell;
