@@ -7,7 +7,8 @@ use crate::device::DacInfo;
 
 use super::super::content_source::ContentSourceKind;
 use super::{
-    blank_and_close_shutter, drain_via_estimator, LoopCtx, OutputModelAdapter, StepOutcome,
+    blank_and_close_shutter, drain_via_estimator, LoopCtx, OutputModelAdapter, PreciseWait,
+    StepOutcome,
 };
 
 const CHUNK_SECS: f64 = 0.010;
@@ -16,8 +17,17 @@ const CHUNK_SECS: f64 = 0.010;
 /// durations so lost time is made up gradually instead of discarded.
 const CATCH_UP_CHUNKS: u32 = 3;
 
+/// A wake-up later than this means that sleeping is not punctual here: other
+/// work holds the cores, or the timer is coarse.
+const LATE_WAKE_LIMIT: Duration = Duration::from_millis(5);
+
+/// How long to poll after such a wake-up before sleeping is tried again.
+const POLL_AFTER_LATE_WAKE: Duration = Duration::from_secs(10);
+
 pub(crate) struct UdpTimedAdapter {
     next_send: Instant,
+    /// Set after a late wake-up; waits poll until then.
+    poll_until: Option<Instant>,
     chunk_points: usize,
     /// pps used to compute the current `chunk_duration`; a change here (even
     /// with the chunk size pinned at the clamp) requires a duration recompute.
@@ -33,11 +43,27 @@ impl UdpTimedAdapter {
         let max = backend.caps().max_points_per_chunk;
         Self {
             next_send: Instant::now(),
+            poll_until: None,
             chunk_points: 0,
             chunk_pps: 0,
             chunk_duration: Duration::from_secs_f64(CHUNK_SECS),
             has_retain: false,
             max_points_per_chunk: max,
+        }
+    }
+
+    fn wait_mode(&self, now: Instant, system: PreciseWait) -> PreciseWait {
+        match self.poll_until {
+            Some(until) if now < until => PreciseWait::POLLING,
+            _ => system,
+        }
+    }
+
+    /// `started` tells an oversleep from a backlog, where the deadline had
+    /// passed before the wait began.
+    fn note_wake(&mut self, started: Instant, deadline: Instant, woke: Instant) {
+        if started < deadline && woke.saturating_duration_since(deadline) > LATE_WAKE_LIMIT {
+            self.poll_until = Some(woke + POLL_AFTER_LATE_WAKE);
         }
     }
 
@@ -59,11 +85,14 @@ impl UdpTimedAdapter {
 
 impl OutputModelAdapter for UdpTimedAdapter {
     fn step(&mut self, ctx: &mut LoopCtx<'_>) -> StepOutcome {
-        if let Err(stopped) = ctx.sleep_until_precise(self.next_send) {
+        let started = Instant::now();
+        let wait = self.wait_mode(started, ctx.clock.precise_wait());
+        if let Err(stopped) = ctx.sleep_until_precise(self.next_send, wait) {
             return stopped;
         }
-        self.next_send += self.chunk_duration;
         let now = Instant::now();
+        self.note_wake(started, self.next_send, now);
+        self.next_send += self.chunk_duration;
         // Bounded catch-up: after a stall (long sleep, backpressure) `next_send`
         // may be far behind `now`. Rather than hard-clamping to `now` — which
         // discards the lost time and permanently drains the device buffer — let
@@ -168,14 +197,15 @@ mod tests {
     use crate::presentation::content_source::{ContentSourceKind, FifoContentSource};
     use crate::presentation::engine::PresentationEngine;
     use crate::presentation::output_model::{
-        LoopCtx, OutputModelAdapter, StepOutcome, SystemClock,
+        Clock, FakeClock, LoopCtx, OutputModelAdapter, PreciseWait, ShutterState, StepOutcome,
+        SystemClock,
     };
     use crate::presentation::session::FrameSessionMetrics;
     use crate::presentation::slice_pipeline::SlicePipeline;
     use crate::presentation::{Frame, TransitionPlan};
     use crate::session::{ControlMsg, SessionControl};
 
-    use super::UdpTimedAdapter;
+    use super::{UdpTimedAdapter, LATE_WAKE_LIMIT, POLL_AFTER_LATE_WAKE};
 
     struct FakeFifo {
         caps: DacCapabilities,
@@ -515,6 +545,294 @@ mod tests {
                     expected,
                     "pps={pps} max={max}: expected {expected}-point slice"
                 );
+            }
+        }
+    }
+
+    fn silent_backend() -> BackendKind {
+        BackendKind::Fifo(Box::new(FakeFifo {
+            caps: DacCapabilities {
+                pps_min: 1_000,
+                pps_max: 100_000,
+                max_points_per_chunk: 179,
+                output_model: OutputModel::UdpTimed,
+            },
+            next_outcomes: Arc::new(Mutex::new(Vec::new())),
+            writes: Arc::new(Mutex::new(Vec::new())),
+            estimator: SoftwareDecayEstimator::new(),
+        }))
+    }
+
+    fn with_ctx<R>(
+        clock: &dyn Clock,
+        control: &SessionControl,
+        control_rx: &mpsc::Receiver<ControlMsg>,
+        shutter: &mut ShutterState,
+        run: impl FnOnce(&mut LoopCtx<'_>) -> R,
+    ) -> R {
+        let mut backend = silent_backend();
+        let mut pipeline = SlicePipeline::new(
+            PresentationEngine::new(Box::new(|_, _, _| TransitionPlan::Transition(Vec::new()))),
+            std::time::Duration::ZERO,
+            None,
+            IdlePolicy::Blank,
+            0,
+        );
+        run(&mut LoopCtx {
+            backend: &mut backend,
+            source: ContentSourceKind::Fifo(&mut pipeline as &mut dyn FifoContentSource),
+            control,
+            control_rx,
+            metrics: &FrameSessionMetrics::new(true),
+            shutter_open: shutter,
+            error_sink: &mut |_| {},
+            target_buffer: std::time::Duration::from_millis(20),
+            pps: 30_000,
+            is_armed: true,
+            clock,
+        })
+    }
+
+    /// Virtual clock where each read takes 1 us, so the time not slept is the
+    /// time polled. Records every sleep.
+    struct TraceClock {
+        clock: FakeClock,
+        polled: Mutex<std::time::Duration>,
+        sleeps: Mutex<Vec<std::time::Duration>>,
+    }
+
+    impl TraceClock {
+        fn new() -> Self {
+            Self {
+                clock: FakeClock::new(),
+                polled: Mutex::new(std::time::Duration::ZERO),
+                sleeps: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Clock for TraceClock {
+        fn now(&self) -> std::time::Instant {
+            let mut polled = self.polled.lock().unwrap();
+            *polled += std::time::Duration::from_micros(1);
+            self.clock.now() + *polled
+        }
+        fn sleep(&self, dur: std::time::Duration) {
+            self.sleeps.lock().unwrap().push(dur);
+            self.clock.sleep(dur);
+        }
+    }
+
+    fn trace_wait(length: std::time::Duration, wait: PreciseWait) -> TraceClock {
+        let clock = TraceClock::new();
+        let (tx, rx) = mpsc::channel();
+        let control = SessionControl::new(tx, std::time::Duration::ZERO, 30_000);
+        let deadline = clock.now() + length;
+        let result = with_ctx(&clock, &control, &rx, &mut ShutterState::Closed, |ctx| {
+            ctx.sleep_until_precise(deadline, wait)
+        });
+        assert!(result.is_ok());
+        assert!(clock.now() >= deadline, "must not send early");
+        clock
+    }
+
+    /// Linux with cores to spare must sleep nearly the whole wait. Everything
+    /// else keeps polling the last 500 us.
+    #[test]
+    fn waiting_for_a_chunk_polls_only_where_sleeping_is_not_punctual() {
+        use std::time::Duration;
+
+        for cores in [1, 2, 3, 4, 32] {
+            let clock = trace_wait(Duration::from_millis(6), PreciseWait::for_system(cores));
+            let polled = clock.polled.into_inner().unwrap();
+            if cfg!(target_os = "linux") && cores >= 4 {
+                assert!(polled <= Duration::from_micros(100), "{cores}: {polled:?}");
+            } else {
+                assert!(polled >= Duration::from_micros(490), "{cores}: {polled:?}");
+            }
+        }
+    }
+
+    /// The polling wait is the only one on Windows, macOS and small machines.
+    /// It must make the same sleeps as the loop it replaced.
+    #[test]
+    fn polling_wait_sleeps_exactly_like_the_original_loop() {
+        use std::time::Duration;
+
+        fn original(clock: &TraceClock, deadline: std::time::Instant) {
+            loop {
+                let now = clock.now();
+                if now >= deadline {
+                    return;
+                }
+                let remaining = deadline.duration_since(now);
+                if remaining > Duration::from_micros(500) {
+                    clock.sleep(
+                        remaining
+                            .saturating_sub(Duration::from_micros(500))
+                            .min(Duration::from_millis(1)),
+                    );
+                }
+            }
+        }
+
+        let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..2_000 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let length = Duration::from_nanos(random % 40_000_000);
+
+            let old = TraceClock::new();
+            let deadline = old.now() + length;
+            original(&old, deadline);
+            let new = trace_wait(length, PreciseWait::POLLING);
+
+            assert_eq!(
+                *new.sleeps.lock().unwrap(),
+                *old.sleeps.lock().unwrap(),
+                "{length:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn late_wake_up_polls_for_a_while_and_then_sleeps_again() {
+        use std::time::Duration;
+
+        let mut adapter = UdpTimedAdapter::new(&silent_backend());
+        let system = PreciseWait::for_system(32);
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(6);
+
+        adapter.note_wake(start, deadline, deadline + LATE_WAKE_LIMIT);
+        assert_eq!(adapter.wait_mode(deadline, system), system, "within limit");
+
+        let backlog = deadline + Duration::from_secs(1);
+        adapter.note_wake(backlog, deadline, backlog);
+        assert_eq!(adapter.wait_mode(backlog, system), system, "no oversleep");
+
+        let woke = deadline + LATE_WAKE_LIMIT + Duration::from_nanos(1);
+        adapter.note_wake(start, deadline, woke);
+        let end = woke + POLL_AFTER_LATE_WAKE;
+        assert_eq!(adapter.wait_mode(woke, system), PreciseWait::POLLING);
+        let last = end - Duration::from_nanos(1);
+        assert_eq!(adapter.wait_mode(last, system), PreciseWait::POLLING);
+        assert_eq!(adapter.wait_mode(end, system), system);
+    }
+
+    /// The same through `step`: after an oversleep, the next wait stops
+    /// sleeping 500 us before its deadline.
+    #[test]
+    fn step_polls_after_it_overslept() {
+        use std::time::{Duration, Instant};
+
+        struct SleepsUntil {
+            wake: Option<Instant>,
+            last_read: Mutex<Instant>,
+            latest_end: Mutex<Option<Instant>>,
+        }
+        impl Clock for SleepsUntil {
+            fn now(&self) -> Instant {
+                let now = Instant::now();
+                *self.last_read.lock().unwrap() = now;
+                now
+            }
+            fn sleep(&self, dur: Duration) {
+                let end = *self.last_read.lock().unwrap() + dur;
+                *self.latest_end.lock().unwrap() = Some(end);
+                let wake = self.wake.unwrap_or(end);
+                std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+        let mut adapter = UdpTimedAdapter::new(&silent_backend());
+        let mut step = |late: Option<Duration>| {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let clock = SleepsUntil {
+                wake: late.map(|late| deadline + late),
+                last_read: Mutex::new(deadline),
+                latest_end: Mutex::new(None),
+            };
+            adapter.next_send = deadline;
+            with_ctx(&clock, &control, &rx, &mut ShutterState::Closed, |ctx| {
+                assert!(matches!(adapter.step(ctx), StepOutcome::Continue));
+            });
+            let latest_end = clock.latest_end.into_inner().unwrap();
+            (deadline, latest_end, adapter.poll_until)
+        };
+
+        let (_, _, poll_until) = step(Some(LATE_WAKE_LIMIT + Duration::from_millis(1)));
+        assert!(poll_until.is_some(), "oversleep must be noticed");
+        let (deadline, latest_end, _) = step(None);
+        assert!(latest_end.unwrap() <= deadline - Duration::from_micros(500));
+    }
+
+    /// Disarm and stop must be noticed within one slice, also when they arrive
+    /// in the last stretch before the deadline.
+    #[test]
+    fn disarm_and_stop_are_noticed_within_one_slice_of_the_wait() {
+        use std::time::Duration;
+
+        struct ActAt<'a> {
+            clock: FakeClock,
+            at: std::time::Instant,
+            act: &'a (dyn Fn() + Sync),
+        }
+        impl Clock for ActAt<'_> {
+            fn now(&self) -> std::time::Instant {
+                self.clock.now()
+            }
+            fn sleep(&self, dur: Duration) {
+                let before = self.clock.now();
+                self.clock.sleep(dur);
+                if before < self.at && self.clock.now() >= self.at {
+                    (self.act)();
+                }
+            }
+        }
+
+        for at_us in [100, 2_500, 4_999, 5_600, 5_990] {
+            for stop in [false, true] {
+                let (tx, rx) = mpsc::channel();
+                let control = SessionControl::new(tx, Duration::ZERO, 30_000);
+                control.arm().unwrap();
+                while rx.try_recv().is_ok() {}
+                let act = || {
+                    if stop {
+                        control.stop().unwrap();
+                    } else {
+                        control.disarm().unwrap();
+                    }
+                };
+                let clock = FakeClock::new();
+                let start = clock.now();
+                let at = start + Duration::from_micros(at_us);
+                let clock = ActAt {
+                    clock,
+                    at,
+                    act: &act,
+                };
+                let mut shutter = ShutterState::Open;
+
+                let wait = clock.precise_wait();
+                let result = with_ctx(&clock, &control, &rx, &mut shutter, |ctx| {
+                    ctx.sleep_until_precise(start + Duration::from_millis(6), wait)
+                });
+
+                let reaction = clock.now() - at;
+                assert!(
+                    reaction <= wait.sleep_slice,
+                    "stop={stop} at {at_us} us took {reaction:?}"
+                );
+                if stop {
+                    assert!(matches!(result, Err(StepOutcome::Stopped)));
+                } else {
+                    assert!(matches!(result, Err(StepOutcome::StateChanged)));
+                    assert_eq!(shutter, ShutterState::Closed);
+                }
             }
         }
     }
