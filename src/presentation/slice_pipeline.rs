@@ -47,8 +47,11 @@ pub(crate) struct SlicePipeline {
     /// Most recently submitted frame, retained so `on_reconnect` can re-prime
     /// the engine after the driver replaces the backend.
     last_pending_frame: Option<Frame>,
-    /// Last point of the last slice, as it went into the output filter: a
+    last_was_cut: bool,
+    /// Last point of the cached slice, as it went into the output filter: a
     /// filter may use coordinates of its own.
+    cached_end: Option<LaserPoint>,
+    /// The same of the last slice the device accepted.
     last_point: Option<LaserPoint>,
     /// Whether the beam went where `last_point` says.
     beam_is_known: bool,
@@ -100,6 +103,8 @@ impl SlicePipeline {
             startup_blank_remaining: 0,
             startup_blank,
             last_pending_frame: None,
+            last_was_cut: false,
+            cached_end: None,
             last_point: None,
             beam_is_known: true,
         }
@@ -109,6 +114,7 @@ impl SlicePipeline {
 
     pub fn set_pending(&mut self, frame: Frame) {
         self.last_pending_frame = Some(frame.clone());
+        self.last_was_cut = false;
         self.engine.set_pending(frame);
     }
 
@@ -118,6 +124,7 @@ impl SlicePipeline {
         self.blank_cached();
         self.color_delay.reset();
         self.last_pending_frame = Some(frame.clone());
+        self.last_was_cut = true;
         self.engine.cut_to(frame);
     }
 
@@ -208,8 +215,7 @@ impl SlicePipeline {
             &mut self.buf[..n],
             &self.idle_policy,
         );
-        self.last_point = Some(self.buf[n - 1]);
-        self.beam_is_known = true;
+        self.cached_end = Some(self.buf[n - 1]);
 
         self.color_delay
             .resize(duration_to_points(self.color_delay_duration, pps));
@@ -266,8 +272,7 @@ impl SlicePipeline {
             &mut self.buf[..n],
             &self.idle_policy,
         );
-        self.last_point = Some(self.buf[n - 1]);
-        self.beam_is_known = true;
+        self.cached_end = Some(self.buf[n - 1]);
 
         self.color_delay
             .resize(duration_to_points(self.color_delay_duration, pps));
@@ -304,6 +309,16 @@ impl SlicePipeline {
     pub fn invalidate(&mut self) {
         self.cached = false;
         self.cached_len = 0;
+        self.cached_end = None;
+    }
+
+    /// The device accepted the cached slice, so the beam goes to its end.
+    fn commit(&mut self) {
+        if let Some(end) = self.cached_end {
+            self.last_point = Some(end);
+            self.beam_is_known = true;
+        }
+        self.invalidate();
     }
 
     /// Shared body for `on_reconnect` across both [`FifoContentSource`] and
@@ -314,7 +329,12 @@ impl SlicePipeline {
         self.reset_color_delay();
         self.last_point = None;
         if let Some(frame) = self.last_pending_frame.clone() {
-            self.engine.set_pending(frame);
+            if self.last_was_cut {
+                // The cut may not have been made before the link dropped.
+                self.engine.cut_to(frame);
+            } else {
+                self.engine.set_pending(frame);
+            }
         }
         self.reset_output_filter(OutputResetReason::Reconnect);
     }
@@ -330,9 +350,7 @@ impl FifoContentSource for SlicePipeline {
     }
 
     fn commit_written(&mut self, _n: usize, _is_armed: bool) {
-        // Frame composition has no per-write derived state to advance for
-        // SlicePipeline; clearing the cache is sufficient.
-        self.invalidate();
+        self.commit();
     }
 
     fn discard_cached(&mut self) {
@@ -393,7 +411,7 @@ impl FrameContentSource for SlicePipeline {
     }
 
     fn commit_written(&mut self, _n: usize, _is_armed: bool) {
-        self.invalidate();
+        self.commit();
     }
 
     fn discard_cached(&mut self) {

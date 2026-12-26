@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::reconnect::ReconnectPolicy;
 use crate::session::{ControlMsg, SessionControl, SessionExit};
 
-use super::driver::{self, DriverInputs, PendingFrame, SourceOwned, SubmittedFrame};
+use super::driver::{self, DriverInputs, PendingFrame, SourceOwned};
 use super::engine::PresentationEngine;
 use super::slice_pipeline::SlicePipeline;
 use super::{default_transition, Frame, OutputResetReason, TransitionFn};
@@ -348,7 +348,7 @@ impl FrameSession {
     /// Submit a frame for display. Latest-wins: overwrites any unconsumed
     /// pending frame immediately, with no buffering or memory growth.
     pub fn send_frame(&self, frame: Frame) {
-        self.submit(frame, false);
+        driver::submit_frame(&self.frame_slot, &self.control, frame, false);
     }
 
     /// Submit a frame that replaces the one that is playing as soon as
@@ -356,13 +356,12 @@ impl FrameSession {
     /// its end. For going dark, or showing something else, while a frame plays
     /// that takes long to draw.
     ///
-    /// The next slice made for the device holds the beam where the last one
-    /// ended, travels to the first point of `frame` as the session's
+    /// The next slice made for the device holds the beam where the last one it
+    /// accepted ended, travels to the first point of `frame` as the session's
     /// [`TransitionFn`] plans, and draws `frame` from there. All of the way is
-    /// dark, whatever the plan says, and no colour that the color delay or the
-    /// output filter still held comes out, as long as a filter holds points
-    /// back for less than the 8 points the beam is held at least. An empty `frame` travels to the
-    /// idle point.
+    /// dark, whatever the plan says. No color that the color delay still held
+    /// comes out, nor one that the output filter held, for a filter that holds
+    /// fewer than 8 points back. An empty `frame` travels to the idle point.
     ///
     /// What the device already has still plays:
     ///
@@ -373,7 +372,13 @@ impl FrameSession {
     /// - Frame-swap devices (Helios) play the frames they hold to the end.
     ///   They always take a new frame next, so all this adds is that the way
     ///   to it is dark. For a frame that fills the device, that is the first
-    ///   part of the frame itself.
+    ///   part of the frame itself. A frame they have refused so far is still
+    ///   sent, dark, and plays for its own length, which at a very low rate is
+    ///   long.
+    ///
+    /// A cut that was made is not made again after a disarm: arming goes on
+    /// within `frame`, as it does with any frame. Around a disarm, cut to a
+    /// dark or an empty frame.
     ///
     /// Every call starts a new hold and travel. Calls that follow each other
     /// faster than that keep the beam dark, so call this once for a change
@@ -381,18 +386,7 @@ impl FrameSession {
     /// sent before the cut is made takes the place of `frame`, and the cut is
     /// still made.
     pub fn cut_to(&self, frame: Frame) {
-        self.submit(frame, true);
-        self.control.request_cut();
-    }
-
-    fn submit(&self, frame: Frame, cut: bool) {
-        // Poisoning policy: the frame slot is latest-wins state, so recover
-        // from a poisoned mutex instead of panicking on the caller's thread.
-        let mut slot = self.frame_slot.lock().unwrap_or_else(|p| p.into_inner());
-        // A cut that was not made yet stays one: the frame it was to replace
-        // must go, whichever frame comes next.
-        let cut = cut || slot.as_ref().is_some_and(|waiting| waiting.cut);
-        *slot = Some(SubmittedFrame { frame, cut });
+        driver::submit_frame(&self.frame_slot, &self.control, frame, true);
     }
 
     /// Returns true if the scheduler thread has finished.

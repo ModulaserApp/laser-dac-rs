@@ -1,6 +1,6 @@
 //! `FrameSession::cut_to`: replacing the frame that is playing before its end.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,13 +10,15 @@ use crate::config::IdlePolicy;
 use crate::device::{DacCapabilities, DacInfo, DacType, OutputModel};
 use crate::error::Result as DacResult;
 use crate::point::LaserPoint;
-use crate::presentation::content_source::FifoContentSource;
+use crate::presentation::content_source::{FifoContentSource, FrameContentSource};
+use crate::presentation::driver;
 use crate::presentation::engine::PresentationEngine;
 use crate::presentation::slice_pipeline::SlicePipeline;
 use crate::presentation::{
     duration_to_points, Frame, FrameSession, FrameSessionConfig, OutputFilter, OutputFilterContext,
     TransitionFn, TransitionPlan,
 };
+use crate::session::SessionControl;
 
 const FULL: u16 = u16::MAX;
 /// Largest distance between two points of the frames and travels used here.
@@ -106,8 +108,14 @@ fn produce(pipeline: &mut SlicePipeline, points: usize, slice: usize, pps: u32) 
 #[test]
 fn nothing_old_is_lit_after_a_cut_wherever_it_falls() {
     let delays = [0, 50, 65_000].map(Duration::from_micros);
-    for (pps, slice) in [(10_000, 7), (30_000, 64), (30_000, 1), (100_000, 500)] {
-        let hold = duration_to_points(Duration::from_micros(500), pps);
+    for (pps, slice) in [
+        (1_000, 7),
+        (10_000, 7),
+        (30_000, 64),
+        (30_000, 1),
+        (100_000, 500),
+    ] {
+        let hold = duration_to_points(Duration::from_micros(500), pps).max(8);
         for (delay, filter) in delays.into_iter().flat_map(|d| [(d, false), (d, true)]) {
             let settle = duration_to_points(delay, pps) + 200;
             for before in 1..=130 {
@@ -207,6 +215,59 @@ fn a_cut_to_an_empty_frame_travels_to_the_idle_point() {
     assert!(next.iter().any(|p| p.g > 0), "a frame sent later is taken");
 }
 
+/// A transition function may light what it returns. Nobody asks it for a loop
+/// at the idle point, however long the beam stays there.
+#[test]
+fn a_cut_to_an_empty_frame_stays_dark_whatever_the_application_plans() {
+    let calls = Arc::new(Mutex::new(0));
+    let travel = |calls: &Arc<Mutex<usize>>| -> TransitionFn {
+        let calls = Arc::clone(calls);
+        Box::new(move |_, to, _| {
+            *calls.lock().unwrap() += 1;
+            TransitionPlan::Transition(vec![red(to.x, to.y); 5])
+        })
+    };
+    let mut fifo = pipeline(travel(&calls), Duration::from_micros(300), true);
+    fifo.set_pending(old_frame());
+    produce(&mut fifo, 10, 10, 30_000);
+    fifo.cut_to(Frame::new(Vec::new()));
+    assert!(produce(&mut fifo, 500, 50, 30_000).iter().all(is_dark));
+    fifo.set_pending(Frame::new(Vec::new()));
+    assert!(produce(&mut fifo, 500, 50, 30_000).iter().all(is_dark));
+    assert_eq!(*calls.lock().unwrap(), 1, "only for the way there");
+
+    let mut swap = pipeline(travel(&calls), Duration::ZERO, false);
+    swap.set_pending(old_frame());
+    swap.produce_frame_swap(30_000, true);
+    FrameContentSource::commit_written(&mut swap, 0, true);
+    swap.cut_to(Frame::new(Vec::new()));
+    for _ in 0..3 {
+        assert!(swap.produce_frame_swap(30_000, true).iter().all(is_dark));
+        FrameContentSource::commit_written(&mut swap, 0, true);
+    }
+}
+
+/// The way out of an empty frame is planned like any other change of frame.
+#[test]
+fn a_frame_after_a_cut_to_an_empty_one_is_travelled_to() {
+    for swap in [false, true] {
+        let mut pipeline = pipeline(holding_travel(), Duration::ZERO, false);
+        pipeline.set_pending(old_frame());
+        produce(&mut pipeline, 10, 10, 30_000);
+        pipeline.cut_to(Frame::new(Vec::new()));
+        let mut path = produce(&mut pipeline, 200, 50, 30_000).split_off(199);
+        pipeline.set_pending(new_frame());
+        path.extend(if swap {
+            pipeline.produce_frame_swap(30_000, true).to_vec()
+        } else {
+            produce(&mut pipeline, 60, 60, 30_000)
+        });
+        let widest = path.windows(2).map(|w| step(&w[0], &w[1]));
+        assert!(widest.fold(0.0, f32::max) < 1.01 * STEP, "{swap}");
+        assert!(path.iter().any(|p| p.g > 0), "{swap}");
+    }
+}
+
 /// The travel callback is given a reference into the frame that was handed
 /// over, and a dark starting point.
 #[test]
@@ -272,6 +333,38 @@ fn a_disarm_right_after_a_cut_makes_it_wait_longer_too() {
     assert!(after.iter().position(|p| !is_dark(p)).unwrap() >= 150);
 }
 
+/// A slice that the device never took says nothing about where the beam is.
+#[test]
+fn a_cut_starts_where_the_last_accepted_slice_ended() {
+    let mut pipeline = pipeline(holding_travel(), Duration::ZERO, false);
+    pipeline.set_pending(old_frame());
+    let accepted = *produce(&mut pipeline, 5, 5, 30_000).last().unwrap();
+    pipeline.produce_fifo_chunk(10, 30_000, true);
+    FifoContentSource::discard_cached(&mut pipeline);
+    FifoContentSource::on_disarm(&mut pipeline);
+    pipeline.cut_to(new_frame());
+    let after = produce(&mut pipeline, 400, 50, 30_000);
+    assert_eq!(step(&accepted, &after[0]), 0.0);
+    assert!(after.iter().position(|p| !is_dark(p)).unwrap() >= 150);
+}
+
+/// The first slice was refused until a disarm dropped it, and the cut comes
+/// after arming again.
+#[test]
+fn a_cut_after_nothing_was_accepted_waits_as_for_an_unknown_beam() {
+    let mut pipeline = pipeline(joining_travel(), Duration::ZERO, false);
+    pipeline.set_pending(old_frame());
+    pipeline.produce_fifo_chunk(10, 30_000, true);
+    FifoContentSource::discard_cached(&mut pipeline);
+    FifoContentSource::on_disarm(&mut pipeline);
+    pipeline.produce_fifo_chunk(10, 30_000, true);
+    FifoContentSource::discard_cached(&mut pipeline);
+    pipeline.cut_to(new_frame());
+    let after = produce(&mut pipeline, 200, 50, 30_000);
+    assert_eq!(after.iter().position(|p| !is_dark(p)), Some(150));
+    assert_eq!(step(&after[0], &new_frame().points()[0]), 0.0);
+}
+
 #[test]
 fn a_cut_before_anything_was_shown_waits_where_the_new_frame_starts() {
     let mut pipeline = pipeline(joining_travel(), Duration::ZERO, false);
@@ -331,8 +424,17 @@ fn a_reconnect_after_a_cut_starts_with_the_new_frame() {
         caps: caps(OutputModel::NetworkFifo),
     };
     FifoContentSource::on_reconnect(&mut pipeline, &info);
-    let after = produce(&mut pipeline, 100, 50, 30_000);
-    assert!(after.iter().all(|p| p.r == 0) && after[2].g > 0);
+    let after = produce(&mut pipeline, 200, 50, 30_000);
+    assert!(after.iter().all(|p| p.r == 0));
+    assert!(after[..150].iter().all(is_dark) && after[150..].iter().any(|p| p.g > 0));
+
+    pipeline.cut_to(Frame::new(Vec::new()));
+    produce(&mut pipeline, 100, 50, 30_000);
+    FifoContentSource::on_reconnect(&mut pipeline, &info);
+    assert!(produce(&mut pipeline, 300, 50, 30_000).iter().all(is_dark));
+    pipeline.set_pending(new_frame());
+    let next = produce(&mut pipeline, 300, 50, 30_000);
+    assert!(next.iter().any(|p| p.g > 0), "it is not stuck on nothing");
 }
 
 #[test]
@@ -342,7 +444,7 @@ fn a_frame_swap_cut_lets_go_of_old_colours_and_holds() {
     let last = *pipeline.produce_frame_swap(30_000, true).last().unwrap();
     pipeline.cut_to(new_frame());
     assert!(pipeline.cached_slice().unwrap().iter().all(is_dark));
-    pipeline.invalidate();
+    FrameContentSource::commit_written(&mut pipeline, 0, true);
     let next = pipeline.produce_frame_swap(30_000, true).to_vec();
     assert!(next.iter().all(|p| p.r == 0));
     assert!(next.iter().position(|p| !is_dark(p)).unwrap() >= 15);
@@ -350,7 +452,7 @@ fn a_frame_swap_cut_lets_go_of_old_colours_and_holds() {
         step(&last, &next[2]) < 2.01 * STEP,
         "it starts where it was"
     );
-    pipeline.invalidate();
+    FrameContentSource::commit_written(&mut pipeline, 0, true);
     let loops = pipeline.produce_frame_swap(30_000, true).to_vec();
     assert!(loops[..15].iter().any(|p| !is_dark(p)), "one cut, one hold");
 }
@@ -362,7 +464,7 @@ fn a_frame_swap_cut_to_a_full_size_frame_is_dark_for_as_long() {
     pipeline.set_frame_capacity(Some(60));
     pipeline.set_pending(old_frame());
     pipeline.produce_frame_swap(30_000, true);
-    pipeline.invalidate();
+    FrameContentSource::commit_written(&mut pipeline, 0, true);
     pipeline.cut_to(Frame::new(vec![green(0.3, -0.6); 60]));
     let next = pipeline.produce_frame_swap(30_000, true).to_vec();
     assert_eq!(next.len(), 60);
@@ -623,6 +725,40 @@ fn a_session_does_not_wait_to_send_old_light_that_was_refused() {
         let writes = running.writes.lock().unwrap();
         assert!(writes[before..].iter().flatten().all(|p| p.r == 0));
     }
+}
+
+/// A request that outlives its frame would darken the first slice of the new
+/// one, which on some devices is a tenth of a second.
+#[test]
+fn a_cut_request_never_outlives_the_frame_it_came_with() {
+    let slot = driver::PendingFrame::default();
+    let control = SessionControl::new(std::sync::mpsc::channel().0, Duration::ZERO, 30_000);
+    let rounds = 50_000;
+    let (taken, waiting) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 1..=rounds {
+                while waiting.load(Ordering::SeqCst) < round {
+                    std::hint::spin_loop();
+                }
+                while driver::take_submitted(&slot, &control).is_none() {
+                    std::hint::spin_loop();
+                }
+                taken.store(round, Ordering::SeqCst);
+            }
+        });
+        let frame = new_frame();
+        let mut outlived = 0;
+        for round in 1..=rounds {
+            waiting.store(round, Ordering::SeqCst);
+            driver::submit_frame(&slot, &control, frame.clone(), true);
+            while taken.load(Ordering::SeqCst) < round {
+                std::hint::spin_loop();
+            }
+            outlived += usize::from(control.is_cut_requested());
+        }
+        assert_eq!(outlived, 0, "of {rounds} requests");
+    });
 }
 
 #[test]
