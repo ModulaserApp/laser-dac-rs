@@ -49,6 +49,10 @@ pub(crate) trait FifoContentSource: Send {
     /// `commit_written`. Used by shared arm/disarm lifecycle handling.
     fn discard_cached(&mut self);
 
+    /// Take the light out of the cached slice, which stays cached. For an
+    /// adapter that keeps retrying a write while a cut is requested.
+    fn blank_cached(&mut self) {}
+
     /// Reserve working-buffer capacity for `n` points.
     fn reserve_buf(&mut self, n: usize);
 
@@ -65,6 +69,11 @@ pub(crate) trait FifoContentSource: Send {
     /// (e.g. `ChunkProducer`).
     #[allow(dead_code)]
     fn submit_frame(&mut self, _frame: Frame) {}
+
+    /// Replace the frame that is playing at the next slice, not at its end,
+    /// and take the light out of a cached slice. No-op as for `submit_frame`.
+    #[allow(dead_code)]
+    fn cut_to(&mut self, _frame: Frame) {}
 
     /// Re-arm the startup-blank window using the current pps. No-op for
     /// sources that don't track startup blanking.
@@ -123,6 +132,11 @@ pub(crate) trait FrameContentSource: Send {
     /// Submit a frame for replay.
     #[allow(dead_code)]
     fn submit_frame(&mut self, _frame: Frame) {}
+
+    /// Replace the frame that is playing at the next slice, not at its end,
+    /// and take the light out of a cached slice. No-op as for `submit_frame`.
+    #[allow(dead_code)]
+    fn cut_to(&mut self, _frame: Frame) {}
 
     /// Re-arm the startup-blank window.
     #[allow(dead_code)]

@@ -211,6 +211,11 @@ impl<'a> LoopCtx<'a> {
                 ControlAction::StateChanged => return Err(StepOutcome::StateChanged),
                 ControlAction::None => {}
             }
+            // A slice is made right after this wait: from the new frame, once
+            // the driver has taken it.
+            if self.control.is_cut_requested() {
+                return Err(StepOutcome::StateChanged);
+            }
         }
     }
 

@@ -72,6 +72,13 @@ impl SourceOwned {
         }
     }
 
+    fn cut_to(&mut self, frame: super::Frame) {
+        match self {
+            SourceOwned::Fifo(s) => s.cut_to(frame),
+            SourceOwned::Frame(s) => s.cut_to(frame),
+        }
+    }
+
     fn arm_startup_blank(&mut self, pps: u32) {
         match self {
             SourceOwned::Fifo(s) => s.arm_startup_blank(pps),
@@ -116,7 +123,13 @@ impl SourceOwned {
 }
 
 /// Latest-wins frame slot the driver polls each iteration.
-pub(crate) type PendingFrame = Arc<Mutex<Option<super::Frame>>>;
+pub(crate) type PendingFrame = Arc<Mutex<Option<SubmittedFrame>>>;
+
+pub(crate) struct SubmittedFrame {
+    pub frame: super::Frame,
+    /// Whether it replaces the current frame before that ends.
+    pub cut: bool,
+}
 
 /// Result of the reconnect-validator closure: `Ok(())` accepts the swap,
 /// `Err(SessionExit::...)` rejects with the given exit reason.
@@ -205,11 +218,17 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
 
         let pps = inputs.control.pps();
         inputs.source.set_color_delay(inputs.control.color_delay());
+        // Before looking in the slot: a request that comes in between only costs
+        // one more pass.
+        inputs.control.clear_cut_request();
         if let Some(slot) = inputs.pending_frame.as_ref() {
             // Poisoning policy: a frame slot is latest-wins state; recover via
             // `into_inner` instead of propagating a scheduler panic to callers.
-            if let Some(frame) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                inputs.source.submit_frame(frame);
+            let submitted = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            match submitted {
+                Some(SubmittedFrame { frame, cut: true }) => inputs.source.cut_to(frame),
+                Some(SubmittedFrame { frame, cut: false }) => inputs.source.submit_frame(frame),
+                None => {}
             }
         }
 

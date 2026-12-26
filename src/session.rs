@@ -82,6 +82,9 @@ struct SessionControlInner {
     desired_state: AtomicU64,
     /// Whether a stop has been requested.
     stop_requested: AtomicBool,
+    /// Whether a submitted frame is waiting to replace the current one before
+    /// its end, for an adapter that would first send more of the current one.
+    cut_requested: AtomicBool,
     /// Channel for waking the scheduler after control state changes.
     control_tx: Mutex<Sender<ControlMsg>>,
     /// Full-precision color delay, read when fresh output is composed.
@@ -107,6 +110,7 @@ impl SessionControl {
             inner: Arc::new(SessionControlInner {
                 desired_state: AtomicU64::new(0),
                 stop_requested: AtomicBool::new(false),
+                cut_requested: AtomicBool::new(false),
                 control_tx: Mutex::new(control_tx),
                 color_delay: Mutex::new(color_delay),
                 rate: Mutex::new(RateState {
@@ -116,6 +120,18 @@ impl SessionControl {
                 }),
             }),
         }
+    }
+
+    pub(crate) fn request_cut(&self) {
+        self.inner.cut_requested.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear_cut_request(&self) {
+        self.inner.cut_requested.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_cut_requested(&self) -> bool {
+        self.inner.cut_requested.load(Ordering::SeqCst)
     }
 
     fn set_desired_armed(&self, armed: bool, msg: ControlMsg) -> Result<()> {

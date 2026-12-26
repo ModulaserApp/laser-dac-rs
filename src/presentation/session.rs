@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::reconnect::ReconnectPolicy;
 use crate::session::{ControlMsg, SessionControl, SessionExit};
 
-use super::driver::{self, DriverInputs, SourceOwned};
+use super::driver::{self, DriverInputs, PendingFrame, SourceOwned, SubmittedFrame};
 use super::engine::PresentationEngine;
 use super::slice_pipeline::SlicePipeline;
 use super::{default_transition, Frame, OutputResetReason, TransitionFn};
@@ -260,7 +260,7 @@ impl Drop for StartBackendGuard {
 pub struct FrameSession {
     control: SessionControl,
     thread: Option<JoinHandle<Result<SessionExit>>>,
-    frame_slot: Arc<Mutex<Option<Frame>>>,
+    frame_slot: PendingFrame,
     metrics: FrameSessionMetrics,
 }
 
@@ -294,7 +294,7 @@ impl FrameSession {
             backend.caps().pps_min,
             backend.caps().pps_max,
         );
-        let frame_slot: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+        let frame_slot: PendingFrame = Arc::default();
         let metrics = FrameSessionMetrics::new(backend.is_connected());
 
         let control_clone = control.clone();
@@ -348,9 +348,51 @@ impl FrameSession {
     /// Submit a frame for display. Latest-wins: overwrites any unconsumed
     /// pending frame immediately, with no buffering or memory growth.
     pub fn send_frame(&self, frame: Frame) {
+        self.submit(frame, false);
+    }
+
+    /// Submit a frame that replaces the one that is playing as soon as
+    /// possible, where [`send_frame`](Self::send_frame) lets that one play to
+    /// its end. For going dark, or showing something else, while a frame plays
+    /// that takes long to draw.
+    ///
+    /// The next slice made for the device holds the beam where the last one
+    /// ended, travels to the first point of `frame` as the session's
+    /// [`TransitionFn`] plans, and draws `frame` from there. All of the way is
+    /// dark, whatever the plan says, and no colour that the color delay or the
+    /// output filter still held comes out, as long as a filter holds points
+    /// back for less than the 8 points the beam is held at least. An empty `frame` travels to the
+    /// idle point.
+    ///
+    /// What the device already has still plays:
+    ///
+    /// - FIFO devices play what they hold, up to the session's target buffer.
+    ///   A slice they have refused so far is sent dark. A LaserCube on USB
+    ///   takes nothing while it is disarmed; the cut then applies when it is
+    ///   armed.
+    /// - Frame-swap devices (Helios) play the frames they hold to the end.
+    ///   They always take a new frame next, so all this adds is that the way
+    ///   to it is dark. For a frame that fills the device, that is the first
+    ///   part of the frame itself.
+    ///
+    /// Every call starts a new hold and travel. Calls that follow each other
+    /// faster than that keep the beam dark, so call this once for a change
+    /// and [`send_frame`](Self::send_frame) for the frames after it. A frame
+    /// sent before the cut is made takes the place of `frame`, and the cut is
+    /// still made.
+    pub fn cut_to(&self, frame: Frame) {
+        self.submit(frame, true);
+        self.control.request_cut();
+    }
+
+    fn submit(&self, frame: Frame, cut: bool) {
         // Poisoning policy: the frame slot is latest-wins state, so recover
         // from a poisoned mutex instead of panicking on the caller's thread.
-        *self.frame_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        let mut slot = self.frame_slot.lock().unwrap_or_else(|p| p.into_inner());
+        // A cut that was not made yet stays one: the frame it was to replace
+        // must go, whichever frame comes next.
+        let cut = cut || slot.as_ref().is_some_and(|waiting| waiting.cut);
+        *slot = Some(SubmittedFrame { frame, cut });
     }
 
     /// Returns true if the scheduler thread has finished.
@@ -383,7 +425,7 @@ impl FrameSession {
         config: FrameSessionConfig,
         control: SessionControl,
         control_rx: mpsc::Receiver<ControlMsg>,
-        frame_slot: Arc<Mutex<Option<Frame>>>,
+        frame_slot: PendingFrame,
         metrics: FrameSessionMetrics,
         reconnect_policy: Option<ReconnectPolicy>,
     ) -> Result<SessionExit> {

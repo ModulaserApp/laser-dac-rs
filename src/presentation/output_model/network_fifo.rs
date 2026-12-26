@@ -129,7 +129,13 @@ impl OutputModelAdapter for NetworkFifoAdapter {
         // sits in e-stop) keeps the backoff and the stall timeout.
         let spin_start = ctx.clock.now();
         let desired_at_start = ctx.control.desired_state();
+        let mut went_dark = false;
         loop {
+            // The driver takes the new frame once this slice is accepted.
+            if !went_dark && ctx.control.is_cut_requested() {
+                source.blank_cached();
+                went_dark = true;
+            }
             let outcome = match source.cached_slice() {
                 Some(slice) => ctx.backend.try_write(pps, slice),
                 None => return StepOutcome::Continue,
