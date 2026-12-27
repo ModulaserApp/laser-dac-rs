@@ -10,10 +10,17 @@ use crate::protocols::lasercube_usb::dac::Stream;
 use crate::protocols::lasercube_usb::error::Error as UsbError;
 use crate::protocols::lasercube_usb::protocol::Sample as LaserCubeUsbSample;
 use crate::protocols::lasercube_usb::{rusb, DacController};
-use crate::protocols::usb_transfer::is_fatal_rusb;
+use crate::protocols::usb_transfer::{is_fatal_rusb, UsbEndpoints};
 use std::time::{Duration, Instant};
 
 /// LaserCube USB DAC backend (LaserDock).
+///
+/// Sessions and streams switch the output on when they are armed. Code that
+/// drives this backend directly has to call
+/// [`set_shutter(true)`](DacBackend::set_shutter) after
+/// [`connect`](DacBackend::connect) and before writing: connecting leaves the
+/// output as it is, and the device takes no more than its buffer holds while
+/// the output is off.
 pub struct LaserCubeUsbBackend {
     device: Option<rusb::Device<rusb::Context>>,
     stream: Option<Stream<rusb::DeviceHandle<rusb::Context>>>,
@@ -130,6 +137,17 @@ fn map_open_error(err: UsbError) -> Error {
     }
 }
 
+/// Everything `connect` does with a claimed device. Output is left alone: the
+/// ring may still hold samples from before, and only `set_shutter` may light
+/// them.
+fn connect_claimed<H: UsbEndpoints>(handle: H, caps: &mut DacCapabilities) -> Result<Stream<H>> {
+    let stream = Stream::initialize(handle).map_err(map_open_error)?;
+    if stream.info().max_dac_rate > 0 {
+        caps.pps_max = stream.info().max_dac_rate;
+    }
+    Ok(stream)
+}
+
 impl DacBackend for LaserCubeUsbBackend {
     fn dac_type(&self) -> DacType {
         DacType::LaserCubeUsb
@@ -149,16 +167,8 @@ impl DacBackend for LaserCubeUsbBackend {
             .take()
             .ok_or_else(|| Error::disconnected("No device available"))?;
 
-        let mut stream = Stream::open(device).map_err(map_open_error)?;
-
-        stream.enable_output().map_err(map_open_error)?;
-
-        let info = stream.info();
-        if info.max_dac_rate > 0 {
-            self.caps.pps_max = info.max_dac_rate;
-        }
-
-        self.stream = Some(stream);
+        let handle = Stream::claim(device).map_err(map_open_error)?;
+        self.stream = Some(connect_claimed(handle, &mut self.caps)?);
         Ok(())
     }
 
@@ -260,12 +270,61 @@ impl FifoBackend for LaserCubeUsbBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stream_error, map_open_error, map_write_error, StreamErrorClass};
+    use super::{
+        classify_stream_error, connect_claimed, map_open_error, map_write_error, StreamErrorClass,
+        UsbEndpoints,
+    };
     use crate::error::Error;
     use crate::error::StallKind;
     use crate::protocols::lasercube_usb::error::Error as UsbError;
+    use crate::protocols::lasercube_usb::protocol::{CMD_GET_MAX_DAC_RATE, CMD_SET_OUTPUT};
     use crate::protocols::lasercube_usb::rusb;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// A device with a maximum rate of 40 kpps that records what it is sent.
+    #[derive(Clone, Default)]
+    struct RecordingUsb(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl UsbEndpoints for RecordingUsb {
+        fn write_bulk(&self, _: u8, buf: &[u8], _: Duration) -> rusb::Result<usize> {
+            self.0.lock().unwrap().push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn read_bulk(&self, _: u8, buf: &mut [u8], _: Duration) -> rusb::Result<usize> {
+            buf.fill(0);
+            if self.0.lock().unwrap().last().map(Vec::as_slice) == Some(&[CMD_GET_MAX_DAC_RATE]) {
+                buf[2..6].copy_from_slice(&40_000u32.to_le_bytes());
+            }
+            Ok(buf.len())
+        }
+        fn write_interrupt(&self, _: u8, buf: &[u8], _: Duration) -> rusb::Result<usize> {
+            Ok(buf.len())
+        }
+        fn read_interrupt(&self, _: u8, _: &mut [u8], _: Duration) -> rusb::Result<usize> {
+            Ok(0)
+        }
+        fn clear_halt(&self, _: u8) -> rusb::Result<()> {
+            Ok(())
+        }
+        fn release_interface(&self, _: u8) -> rusb::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn connecting_takes_the_rate_limit_and_leaves_the_output_alone() {
+        let usb = RecordingUsb::default();
+        let mut caps = crate::protocols::lasercube_usb::default_capabilities();
+
+        let stream = connect_claimed(usb.clone(), &mut caps).unwrap();
+
+        assert_eq!(caps.pps_max, 40_000);
+        let sent = usb.0.lock().unwrap().clone();
+        assert!(sent.len() > 10, "the whole sequence ran");
+        assert!(sent.iter().all(|command| command[0] != CMD_SET_OUTPUT));
+        drop(stream);
+    }
 
     #[test]
     fn classify_stream_error_covers_every_variant() {

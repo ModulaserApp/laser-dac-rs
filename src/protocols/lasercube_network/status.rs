@@ -140,6 +140,12 @@ impl LaserCubeNetworkStatus {
         })
     }
 
+    /// The serial number, unless the device reports none (empty or all zero).
+    pub(super) fn serial(&self) -> Option<&str> {
+        let serial = self.serial_number.trim();
+        serial.bytes().any(|b| b != b'0').then_some(serial)
+    }
+
     pub fn is_plugged_in(&self) -> bool {
         self.battery_percent == 255
     }

@@ -183,7 +183,7 @@ impl SharedTransportState {
         state.host_queue_len = 0;
     }
 
-    pub(super) fn mark_disconnected(&self) {
+    pub(crate) fn mark_disconnected(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.connected = false;
     }
@@ -221,8 +221,40 @@ impl SharedTransportState {
     }
 
     pub(crate) fn is_usable(&self) -> bool {
-        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        state.connected && !communication_stale(&state, Instant::now())
+        self.if_usable(|| {})
+    }
+
+    /// Run `send` unless the connection is lost, and return whether it ran.
+    ///
+    /// The lock is held while it runs. So once anyone else has counted the
+    /// connection as lost, nothing sent this way can still follow. `send` must
+    /// not block, nor use this state.
+    pub(super) fn if_usable(&self, send: impl FnOnce()) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Once anyone has seen the connection as lost it stays lost, and its
+        // worker only keeps the device dark. A device that answers again must
+        // be connected to afresh.
+        if communication_stale(&state, Instant::now()) {
+            state.connected = false;
+        }
+        if state.connected {
+            send();
+        }
+        state.connected
+    }
+
+    /// Pretend the device has been silent for longer than the timeout.
+    #[cfg(test)]
+    pub(crate) fn expire_comms(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.last_comms = Instant::now().checked_sub(COMMS_STALE_TIMEOUT * 2);
+    }
+
+    /// Accept no more points, like a transport that does not get rid of them.
+    #[cfg(test)]
+    pub(crate) fn refuse_points(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.host_queue_capacity = 0;
     }
 }
 
@@ -302,6 +334,15 @@ mod tests {
     fn transport_state_is_usable_while_comms_are_fresh() {
         let state = state_with_host_queue(0);
         assert!(state.is_usable());
+    }
+
+    #[test]
+    fn a_lost_connection_stays_lost_when_the_device_answers_again() {
+        let state = state_with_host_queue(0);
+        state.expire_comms();
+        assert!(!state.is_usable());
+        state.inner.lock().unwrap().last_comms = Some(Instant::now());
+        assert!(!state.is_usable());
     }
 
     #[test]

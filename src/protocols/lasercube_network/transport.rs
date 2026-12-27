@@ -1,6 +1,7 @@
 //! Single-threaded LaserCube network transport worker.
 
 mod handle;
+mod keep_dark;
 mod state;
 mod worker;
 
@@ -96,6 +97,12 @@ pub struct AddressedDevice {
 impl AddressedDevice {
     pub fn ip(&self) -> IpAddr {
         self.source_addr.ip()
+    }
+
+    /// Whether `status` comes from a device with another serial number. `None`
+    /// when either of them reports none.
+    fn is_another(&self, status: &LaserCubeNetworkStatus) -> Option<bool> {
+        Some(self.status.serial()? != status.serial()?)
     }
 
     /// Socket address to send commands to.

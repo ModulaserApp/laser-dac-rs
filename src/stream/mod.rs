@@ -748,9 +748,9 @@ impl Dac {
             ));
         }
 
-        // Connect can tighten live capabilities and can itself enable output on
-        // some hardware (LaserCube USB). Establish confirmed closure first,
-        // then validate and publish the connected capability snapshot.
+        // Connect can tighten live capabilities, and the device may still have
+        // its output on from before. Establish confirmed closure first, then
+        // validate and publish the connected capability snapshot.
         if !backend.is_connected() {
             if let Err(err) = backend.connect() {
                 backend.close_and_disconnect();
