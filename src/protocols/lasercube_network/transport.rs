@@ -99,13 +99,10 @@ impl AddressedDevice {
         self.source_addr.ip()
     }
 
-    /// Whether `status` comes from a device with another serial number. False
+    /// Whether `status` comes from a device with another serial number. `None`
     /// when either of them reports none.
-    fn is_another(&self, status: &LaserCubeNetworkStatus) -> bool {
-        match (self.status.serial(), status.serial()) {
-            (Some(ours), Some(theirs)) => ours != theirs,
-            _ => false,
-        }
+    fn is_another(&self, status: &LaserCubeNetworkStatus) -> Option<bool> {
+        Some(self.status.serial()? != status.serial()?)
     }
 
     /// Socket address to send commands to.

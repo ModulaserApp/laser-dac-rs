@@ -41,6 +41,8 @@ pub(super) struct TransportWorker<S> {
     packet_sample_counts: [u16; 256],
     current_rate: u32,
     output_enabled: bool,
+    /// A device with another serial number has answered at our address.
+    another_answered: bool,
     next_send_due: Instant,
     next_full_info_due: Instant,
     next_diagnostic_log_due: Instant,
@@ -76,6 +78,7 @@ impl<S: DatagramSocket> TransportWorker<S> {
             packet_sample_counts: [0; 256],
             current_rate,
             output_enabled: false,
+            another_answered: false,
             next_send_due: now,
             next_full_info_due: now + FULL_INFO_POLL_INACTIVE,
             next_diagnostic_log_due: now + DIAGNOSTIC_LOG_PERIOD,
@@ -93,7 +96,7 @@ impl<S: DatagramSocket> TransportWorker<S> {
                 self.clear_pending_points();
                 self.output_enabled = false;
                 self.record_output_enabled(false);
-                keep_dark(&self.device, &priority_rx);
+                keep_dark(&self.device, &priority_rx, self.another_answered);
                 return;
             }
             let now = Instant::now();
@@ -107,6 +110,9 @@ impl<S: DatagramSocket> TransportWorker<S> {
                 break;
             }
             self.drain_acks(now);
+            if !self.state.is_usable() {
+                continue;
+            }
             self.decay_free_estimate(now);
             self.poll_full_info_if_due(now);
             self.try_send_due_packet(now);
@@ -126,9 +132,7 @@ impl<S: DatagramSocket> TransportWorker<S> {
                     generation,
                 }) => {
                     self.active_generation = generation;
-                    // Never "on" over a lost connection: it may arrive long
-                    // after the application wanted it.
-                    let enabled = enabled && self.state.is_usable();
+                    let enabled = enabled && self.switch_on();
                     if !enabled {
                         self.clear_pending_points();
                     }
@@ -136,7 +140,9 @@ impl<S: DatagramSocket> TransportWorker<S> {
                     self.next_full_info_due =
                         Instant::now() + full_info_poll_period(self.output_enabled);
                     self.record_output_enabled(enabled);
-                    let _ = send_repeated(&self.cmd_socket, &command::set_output(enabled));
+                    if !enabled {
+                        let _ = send_repeated(&self.cmd_socket, &command::set_output(false));
+                    }
                 }
                 Ok(PriorityCommand::StopOutput { generation }) => {
                     self.active_generation = generation;
@@ -229,8 +235,9 @@ impl<S: DatagramSocket> TransportWorker<S> {
                     if let Ok(status) =
                         LaserCubeNetworkStatus::parse(&self.recv_buffer[..len], self.device.ip())
                     {
-                        if self.device.is_another(&status) {
+                        if self.device.is_another(&status) == Some(true) {
                             // Its output is not ours to switch.
+                            self.another_answered = true;
                             log::warn!(
                                 "LaserCube network: another device answers at {}; giving up the \
                                  connection",
@@ -365,26 +372,34 @@ impl<S: DatagramSocket> TransportWorker<S> {
         state.last_comms = Some(now);
     }
 
+    /// The only place that switches the output on. Never over a lost
+    /// connection: it may arrive long after the application wanted it.
+    fn switch_on(&self) -> bool {
+        self.state.if_usable(|| {
+            let _ = send_repeated(&self.cmd_socket, &command::set_output(true));
+        })
+    }
+
     /// Re-assert the intended output state when the device reports otherwise.
     /// A correlated loss of both `set_output` datagrams would otherwise leave the
     /// device out of sync with the worker's intent (dark show / stuck-on beam).
     fn reconcile_output_enable(&mut self, reported_enabled: bool, interlock_enabled: bool) {
-        if reported_enabled == self.output_enabled || !self.state.is_usable() {
+        if reported_enabled == self.output_enabled {
             return;
         }
         if self.output_enabled {
+            if !self.switch_on() {
+                return;
+            }
             if interlock_enabled {
                 log::warn!(
                     "LaserCube network: output intended ON but device reports OFF with interlock \
-                     OPEN; re-sending set_output(true) (enable will not take effect until the \
+                     OPEN; re-sent set_output(true) (enable will not take effect until the \
                      interlock closes)"
                 );
             } else {
-                log::warn!(
-                    "LaserCube network: output enable was lost; re-sending set_output(true)"
-                );
+                log::warn!("LaserCube network: output enable was lost; re-sent set_output(true)");
             }
-            let _ = send_repeated(&self.cmd_socket, &command::set_output(true));
         } else {
             log::warn!(
                 "LaserCube network: output intended OFF but device reports ON; re-sending \
@@ -652,9 +667,24 @@ mod tests {
     struct FakeSocket {
         sent: Arc<Mutex<Vec<Vec<u8>>>>,
         recv_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        on_packet: Arc<Mutex<Option<PacketHook>>>,
     }
 
+    type PacketHook = Box<dyn Fn(&[u8]) + Send>;
+
     impl FakeSocket {
+        /// Run `hook` just before a packet goes out and just after one came
+        /// in, to force what another thread does at that very moment.
+        fn on_packet(&self, hook: impl Fn(&[u8]) + Send + 'static) {
+            *self.on_packet.lock().unwrap() = Some(Box::new(hook));
+        }
+
+        fn run_hook(&self, packet: &[u8]) {
+            if let Some(hook) = self.on_packet.lock().unwrap().as_ref() {
+                hook(packet);
+            }
+        }
+
         fn push_recv(&self, packet: Vec<u8>) {
             self.recv_queue.lock().unwrap().push_back(packet);
         }
@@ -666,6 +696,7 @@ mod tests {
 
     impl DatagramSocket for FakeSocket {
         fn send(&self, buffer: &[u8]) -> io::Result<usize> {
+            self.run_hook(buffer);
             self.sent.lock().unwrap().push(buffer.to_vec());
             Ok(buffer.len())
         }
@@ -679,6 +710,7 @@ mod tests {
             };
             let len = packet.len().min(buffer.len());
             buffer[..len].copy_from_slice(&packet[..len]);
+            self.run_hook(&packet);
             Ok(len)
         }
     }
@@ -905,6 +937,84 @@ mod tests {
         assert!(!worker.output_enabled);
         let sent = cmd_socket.sent_packets();
         assert!(!sent.contains(&vec![0x80, 0x01]), "{sent:02x?}");
+    }
+
+    /// The scheduler can give up on the connection at any moment, so also when
+    /// the worker has just decided to switch the output on.
+    #[test]
+    fn a_connection_cannot_get_lost_between_the_decision_and_the_on() {
+        let mut lost_first = Vec::new();
+        for path in ["queued command", "status answer"] {
+            let (mut worker, cmd_socket, _data_socket) = fake_worker();
+            let state = worker.state.clone();
+            let lost_before_on = Arc::new(Mutex::new(false));
+            let lost = lost_before_on.clone();
+            cmd_socket.on_packet(move |packet| {
+                // Only possible while the worker does not hold the state.
+                let free = state.inner.try_lock().is_ok();
+                if packet == [0x80, 0x01] && free {
+                    state.mark_disconnected();
+                    *lost.lock().unwrap() = true;
+                }
+            });
+
+            if path == "queued command" {
+                let (priority_tx, priority_rx) = mpsc::channel();
+                priority_tx
+                    .send(PriorityCommand::SetOutput {
+                        enabled: true,
+                        generation: 0,
+                    })
+                    .unwrap();
+                worker.process_priority_commands(&priority_rx);
+            } else {
+                worker.output_enabled = true;
+                cmd_socket.push_recv(full_info_bytes(false, false));
+                worker.drain_acks(Instant::now());
+            }
+
+            assert!(cmd_socket.sent_packets().contains(&vec![0x80, 0x01]));
+            if *lost_before_on.lock().unwrap() {
+                lost_first.push(path);
+            }
+        }
+        assert!(
+            lost_first.is_empty(),
+            "sent \"on\" over a lost connection: {lost_first:?}"
+        );
+    }
+
+    #[test]
+    fn another_device_gets_neither_points_nor_commands_once_recognised() {
+        let (mut worker, cmd_socket, data_socket) = fake_worker();
+        let newcomer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        worker.device.cmd_port = newcomer.local_addr().unwrap().port();
+        worker.device.status.serial_number = "010203040506".into();
+        worker.output_enabled = true;
+        worker.state.reserve_host_points(80).unwrap().commit();
+        worker.queue.extend(vec![Point::blank(); 80]);
+        let mut answer = full_info_bytes(false, false);
+        answer[26] = 0xAA;
+        cmd_socket.push_recv(answer);
+
+        // The session ends in the same moment.
+        let (priority_tx, priority_rx) = mpsc::channel();
+        cmd_socket.on_packet(move |packet| {
+            if packet[0] == CMD_GET_FULL_INFO {
+                let _ = priority_tx.send(PriorityCommand::Shutdown { generation: 1 });
+            }
+        });
+        let (_tx, rx) = mpsc::sync_channel(1);
+        worker.run(rx, priority_rx);
+
+        assert!(data_socket.sent_packets().is_empty(), "points were sent");
+        let commands = cmd_socket.sent_packets();
+        assert!(commands.iter().all(|c| c[0] != 0x80), "{commands:02x?}");
+        newcomer.set_nonblocking(true).unwrap();
+        let mut packet = [0u8; 16];
+        while let Ok(len) = newcomer.recv(&mut packet) {
+            assert_eq!(packet[..len], [CMD_GET_FULL_INFO]);
+        }
     }
 
     #[test]

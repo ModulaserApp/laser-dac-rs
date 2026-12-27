@@ -489,7 +489,7 @@ fn handle_shutter_transition(
             if let Err(e) = backend.reset_device_buffer() {
                 log::error!("reset_device_buffer on arm failed; disconnecting safely: {e}");
                 command_close(backend, shutter_state, true);
-                let _ = backend.disconnect();
+                backend.abandon();
                 return TransitionOutcome::Disconnected(e);
             }
             *handled_state = desired;

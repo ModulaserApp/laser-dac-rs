@@ -64,11 +64,20 @@ pub trait DacBackend: Send + 'static {
     ///
     /// A session that loses its device calls this with `false` on the lost
     /// backend before it reports the loss. Nothing the backend runs by itself
-    /// may open the output after that.
+    /// may open the output after that. The call can come more than once, and
+    /// also after [`abandon`](Self::abandon) or
+    /// [`disconnect`](Self::disconnect): it must then do no harm and return
+    /// promptly.
     fn set_shutter(&mut self, open: bool) -> Result<()>;
 
     /// Give up on a connection that failed, unlike an orderly
     /// [`disconnect`](Self::disconnect).
+    ///
+    /// A session calls this when it is the one that gives up: a write stalled,
+    /// failed with anything but [`Error::Disconnected`], or the device buffer
+    /// could not be reset. It does not when the backend itself knows that the
+    /// connection is gone, because it returned [`Error::Disconnected`] or is no
+    /// longer [connected](Self::is_connected). It then only closes the shutter.
     ///
     /// A backend whose device can only be told to go dark over that connection
     /// may keep trying to until it is disconnected or dropped. By default this

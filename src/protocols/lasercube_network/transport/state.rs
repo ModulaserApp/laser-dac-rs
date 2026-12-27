@@ -221,12 +221,24 @@ impl SharedTransportState {
     }
 
     pub(crate) fn is_usable(&self) -> bool {
+        self.if_usable(|| {})
+    }
+
+    /// Run `send` unless the connection is lost, and return whether it ran.
+    ///
+    /// The lock is held while it runs. So once anyone else has counted the
+    /// connection as lost, nothing sent this way can still follow. `send` must
+    /// not block, nor use this state.
+    pub(super) fn if_usable(&self, send: impl FnOnce()) -> bool {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         // Once anyone has seen the connection as lost it stays lost, and its
         // worker only keeps the device dark. A device that answers again must
         // be connected to afresh.
         if communication_stale(&state, Instant::now()) {
             state.connected = false;
+        }
+        if state.connected {
+            send();
         }
         state.connected
     }
