@@ -72,6 +72,13 @@ impl SourceOwned {
         }
     }
 
+    fn cut_to(&mut self, frame: super::Frame) {
+        match self {
+            SourceOwned::Fifo(s) => s.cut_to(frame),
+            SourceOwned::Frame(s) => s.cut_to(frame),
+        }
+    }
+
     fn arm_startup_blank(&mut self, pps: u32) {
         match self {
             SourceOwned::Fifo(s) => s.arm_startup_blank(pps),
@@ -116,7 +123,45 @@ impl SourceOwned {
 }
 
 /// Latest-wins frame slot the driver polls each iteration.
-pub(crate) type PendingFrame = Arc<Mutex<Option<super::Frame>>>;
+pub(crate) type PendingFrame = Arc<Mutex<Option<SubmittedFrame>>>;
+
+pub(crate) struct SubmittedFrame {
+    pub frame: super::Frame,
+    /// Whether it replaces the current frame before that ends.
+    pub cut: bool,
+}
+
+/// Put `frame` in the slot. A cut that was not made yet stays one: the frame
+/// it was to replace must go, whichever frame comes next.
+///
+/// The request for a cut is raised and withdrawn with the slot locked, so it
+/// stands exactly while the slot holds one. Raised any later, it would make an
+/// adapter darken the first slice of the new frame.
+///
+/// Poisoning policy: a frame slot is latest-wins state; recover via
+/// `into_inner` instead of propagating a panic to the other thread.
+pub(crate) fn submit_frame(
+    slot: &PendingFrame,
+    control: &SessionControl,
+    frame: super::Frame,
+    cut: bool,
+) {
+    let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+    let cut = cut || slot.as_ref().is_some_and(|waiting| waiting.cut);
+    if cut {
+        control.request_cut();
+    }
+    *slot = Some(SubmittedFrame { frame, cut });
+}
+
+pub(crate) fn take_submitted(
+    slot: &PendingFrame,
+    control: &SessionControl,
+) -> Option<SubmittedFrame> {
+    let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+    control.clear_cut_request();
+    slot.take()
+}
 
 /// Result of the reconnect-validator closure: `Ok(())` accepts the swap,
 /// `Err(SessionExit::...)` rejects with the given exit reason.
@@ -206,10 +251,10 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
         let pps = inputs.control.pps();
         inputs.source.set_color_delay(inputs.control.color_delay());
         if let Some(slot) = inputs.pending_frame.as_ref() {
-            // Poisoning policy: a frame slot is latest-wins state; recover via
-            // `into_inner` instead of propagating a scheduler panic to callers.
-            if let Some(frame) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                inputs.source.submit_frame(frame);
+            match take_submitted(slot, &inputs.control) {
+                Some(SubmittedFrame { frame, cut: true }) => inputs.source.cut_to(frame),
+                Some(SubmittedFrame { frame, cut: false }) => inputs.source.submit_frame(frame),
+                None => {}
             }
         }
 

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::reconnect::ReconnectPolicy;
 use crate::session::{ControlMsg, SessionControl, SessionExit};
 
-use super::driver::{self, DriverInputs, SourceOwned};
+use super::driver::{self, DriverInputs, PendingFrame, SourceOwned};
 use super::engine::PresentationEngine;
 use super::slice_pipeline::SlicePipeline;
 use super::{default_transition, Frame, OutputResetReason, TransitionFn};
@@ -260,7 +260,7 @@ impl Drop for StartBackendGuard {
 pub struct FrameSession {
     control: SessionControl,
     thread: Option<JoinHandle<Result<SessionExit>>>,
-    frame_slot: Arc<Mutex<Option<Frame>>>,
+    frame_slot: PendingFrame,
     metrics: FrameSessionMetrics,
 }
 
@@ -294,7 +294,7 @@ impl FrameSession {
             backend.caps().pps_min,
             backend.caps().pps_max,
         );
-        let frame_slot: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
+        let frame_slot: PendingFrame = Arc::default();
         let metrics = FrameSessionMetrics::new(backend.is_connected());
 
         let control_clone = control.clone();
@@ -348,9 +348,87 @@ impl FrameSession {
     /// Submit a frame for display. Latest-wins: overwrites any unconsumed
     /// pending frame immediately, with no buffering or memory growth.
     pub fn send_frame(&self, frame: Frame) {
-        // Poisoning policy: the frame slot is latest-wins state, so recover
-        // from a poisoned mutex instead of panicking on the caller's thread.
-        *self.frame_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+        driver::submit_frame(&self.frame_slot, &self.control, frame, false);
+    }
+
+    /// Submit a frame that replaces the one that is playing as soon as
+    /// possible, where [`send_frame`](Self::send_frame) lets that one play to
+    /// its end. For going dark, or showing something else, while a frame plays
+    /// that takes long to draw.
+    ///
+    /// The next slice made for the device holds the beam where the last one it
+    /// accepted ended, travels to the first point of `frame` as the session's
+    /// [`TransitionFn`] plans, and draws `frame` from there. All of the way is
+    /// dark, whatever the plan says. An empty `frame` travels to the idle point
+    /// and stays there dark.
+    ///
+    /// # What can still come out lit
+    ///
+    /// **This is not an emergency stop.** For that, disarm, and have a hardware
+    /// interlock.
+    ///
+    /// Everything the backend had accepted when this returns still comes out,
+    /// and so does the write that is under way at that moment. What it has not
+    /// accepted goes out dark. No color comes out that the color delay still
+    /// held, nor one that the output filter held, if it holds fewer than 8
+    /// points back. After a cut to an empty `frame` it can hold any number for
+    /// as long as the output stays there.
+    ///
+    /// Backends have queues of their own, which this does not empty. The
+    /// session aims for the amounts in the first column. Only the second is a
+    /// limit.
+    ///
+    /// | Output | Accepted points that normally still play | Limit in the code |
+    /// | --- | --- | --- |
+    /// | Ether Dream | 80 ms, less where 80 % of its ring is less | The device's ring, from 1,799 points up depending on the model |
+    /// | LaserCube Wi-Fi | 120 ms, library and device together | Twice the device's buffer or 8 packets, whichever is more, in the library (12,000 points for a buffer of 6,000), and the device's buffer |
+    /// | IDN | The packet being sent, and what the projector buffers. A packet holds the points of 10 ms, rounded up, but no more than fit in one: at 30,000 points a second 179 of them are 6 ms, at 101 two of them are 20 ms | None: packets pile up in the library while it waits for an acknowledgement |
+    /// | AVB | 50 ms, and what the audio device buffers | 200 ms, and what the audio device buffers |
+    /// | Oscilloscope | 50 ms, and what the audio device buffers | 100 ms or 4,096 samples, whichever is more, and what the audio device buffers |
+    /// | LaserCube USB | One write of 512 points, and the device's ring: 768 points on the one measured | The same, with the ring the device reports |
+    /// | Helios | Two frames | Two frames of 4,095 points |
+    /// | Custom backends, ShowNET | What they queue | None that the library knows |
+    ///
+    /// Points are a time only at a known rate: 4,095 of them are 0.14 s at
+    /// 30,000 points a second and 4 s at 1,000. When the rate changes, points
+    /// that already wait can play at the new one, and more can be queued than
+    /// the session aims for.
+    ///
+    /// These are amounts of light, not deadlines. Points that wait in a queue
+    /// while a link stalls come out when it recovers. A LaserCube on Wi-Fi is
+    /// given up only after 6 s, so its old light can appear seconds later.
+    ///
+    /// AVB and the oscilloscope resample to the audio rate, which blends the
+    /// last lit color into the first two or three dark points.
+    ///
+    /// # Where the way starts
+    ///
+    /// The start is a position as it went into the output filter; one that
+    /// moves points is not undone. It is the last point that was accepted, with
+    /// two exceptions, both in the dark: a Helios leaves out the last point of
+    /// a frame of 45, 109, 173, … points, and some Ether Dream firmware keeps
+    /// part of a slice it refuses, so that the beam jumps back when the whole
+    /// slice is sent again.
+    ///
+    /// A LaserCube on USB takes nothing while it is disarmed; the cut then
+    /// applies when it is armed. A frame that a frame-swap device has refused
+    /// so far is still sent, dark, and plays for its own length, which at a
+    /// very low rate is long. If the new frame leaves no room for the way to
+    /// it, the beam jumps, and stays dark for as long as the way would take.
+    ///
+    /// # Using it
+    ///
+    /// A cut that was made is not made again after a disarm: arming goes on
+    /// within `frame`, as it does with any frame. Around a disarm, cut to a
+    /// dark or an empty frame.
+    ///
+    /// Every call starts a new hold and travel. Calls that follow each other
+    /// faster than that keep the beam dark, so call this once for a change
+    /// and [`send_frame`](Self::send_frame) for the frames after it. A frame
+    /// sent before the cut is made takes the place of `frame`, and the cut is
+    /// still made.
+    pub fn cut_to(&self, frame: Frame) {
+        driver::submit_frame(&self.frame_slot, &self.control, frame, true);
     }
 
     /// Returns true if the scheduler thread has finished.
@@ -383,7 +461,7 @@ impl FrameSession {
         config: FrameSessionConfig,
         control: SessionControl,
         control_rx: mpsc::Receiver<ControlMsg>,
-        frame_slot: Arc<Mutex<Option<Frame>>>,
+        frame_slot: PendingFrame,
         metrics: FrameSessionMetrics,
         reconnect_policy: Option<ReconnectPolicy>,
     ) -> Result<SessionExit> {

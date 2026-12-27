@@ -30,6 +30,8 @@ pub(crate) struct NetworkFifoAdapter {
     /// Rate of the last accepted write. Network DACs learn a new rate from the
     /// next data write, so until then the buffer keeps draining at this one.
     written_pps: Option<u32>,
+    /// Rate the source's cached slice was made for.
+    cached_pps: u32,
 }
 
 impl NetworkFifoAdapter {
@@ -37,6 +39,7 @@ impl NetworkFifoAdapter {
         Self {
             max_points: backend.caps().max_points_per_chunk,
             written_pps: None,
+            cached_pps: 0,
         }
     }
 }
@@ -117,7 +120,23 @@ impl OutputModelAdapter for NetworkFifoAdapter {
             }
         };
 
-        let n = source.produce_chunk(target_points, pps, ctx.is_armed).len();
+        // `arm()` on an armed session ends the wait below without a change of
+        // state. The slice is then still there, and what follows it is made to
+        // continue from its end, so it goes out first, at its own rate: its
+        // dark points are a time. Not once the session is disarmed, although
+        // the driver may not have discarded it yet: it can be lit.
+        let kept = match source.cached_slice() {
+            Some(slice) if ctx.is_armed => Some(slice.len()),
+            _ => None,
+        };
+        let (n, pps) = match kept {
+            Some(n) => (n, self.cached_pps),
+            None => {
+                let made = source.produce_chunk(target_points, pps, ctx.is_armed);
+                (made.len(), pps)
+            }
+        };
+        self.cached_pps = pps;
         if n == 0 {
             ctx.sleep_and_mark_activity(Duration::from_millis(1));
             return StepOutcome::Continue;
@@ -130,6 +149,10 @@ impl OutputModelAdapter for NetworkFifoAdapter {
         let spin_start = ctx.clock.now();
         let desired_at_start = ctx.control.desired_state();
         loop {
+            // The driver takes the new frame once this slice is accepted.
+            if ctx.control.is_cut_requested() {
+                source.blank_cached();
+            }
             let outcome = match source.cached_slice() {
                 Some(slice) => ctx.backend.try_write(pps, slice),
                 None => return StepOutcome::Continue,
