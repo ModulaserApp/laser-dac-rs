@@ -2303,4 +2303,60 @@ mod tests {
         assert_eq!(header.command, IDNCMD_PING_RESPONSE);
         assert_eq!(header.sequence, 7);
     }
+
+    /// Every waiting datagram, as its length and its last point.
+    fn received(server: &UdpSocket) -> Vec<(usize, PointXyrgbi)> {
+        server
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut buf = [0; 2048];
+        std::iter::from_fn(|| {
+            let len = server.recv(&mut buf).ok()?;
+            let last = (&buf[len - XYRGBI_SAMPLE_SIZE..len]).read_bytes().unwrap();
+            Some((len, last))
+        })
+        .collect()
+    }
+
+    fn numbered(n: usize) -> Vec<PointXyrgbi> {
+        (0..n)
+            .map(|i| PointXyrgbi::new(i as i16, 0, 255, 255, 255, 255))
+            .collect()
+    }
+
+    #[test]
+    fn write_wave_while_splits_a_frame_like_write_frame() {
+        for size in [1, 19, 20, 176, 179, 180, 500, 3_000] {
+            let points = numbered(size);
+            let (mut stream, server) = connected_stream();
+            stream.write_frame(&points).unwrap();
+            let expected = received(&server);
+
+            let (mut stream, server) = connected_stream();
+            let write = stream.write_wave_while(&points, false, &mut || true);
+            assert!(write.ok);
+            assert_eq!(write.points, size);
+            assert_eq!(received(&server), expected, "{size} points");
+        }
+    }
+
+    #[test]
+    fn write_wave_while_stops_between_datagrams() {
+        let points = numbered(3_000);
+        for allowed in [0, 1, 2, 5] {
+            let (mut stream, server) = connected_stream();
+            let mut asked = 0;
+            let write = stream.write_wave_while(&points, true, &mut || {
+                asked += 1;
+                asked <= allowed
+            });
+            let datagrams = received(&server);
+            assert!(write.ok);
+            assert_eq!(datagrams.len(), allowed);
+            assert_eq!(write.first_seq.is_some(), allowed > 0);
+            // `points` names the last point that really left.
+            let last_sent = write.points.checked_sub(1).map(|i| points[i]);
+            assert_eq!(datagrams.last().map(|(_, last)| *last), last_sent);
+        }
+    }
 }
