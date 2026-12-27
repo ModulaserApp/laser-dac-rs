@@ -113,6 +113,16 @@ const STARTUP_LEAD_US: u64 = 30_000;
 /// re-anchored to the wall clock.
 const REANCHOR_MIN_GAP_US: u64 = 50_000;
 
+/// How much of a frame [`Stream::write_wave_while`] sent.
+pub(crate) struct PartialWrite {
+    /// Sequence number of the first datagram, if it was sent.
+    pub(crate) first_seq: Option<u16>,
+    /// Points handed to the network, from the start of the frame.
+    pub(crate) points: usize,
+    /// Whether every datagram that was tried could be sent.
+    pub(crate) ok: bool,
+}
+
 /// A streaming connection to an IDN server.
 pub struct Stream {
     /// The addressed DAC (server + selected service)
@@ -587,10 +597,16 @@ impl Stream {
     /// Send the remaining points of a **Wave**-mode frame as independent
     /// chunks, each with its own sample chunk header.
     fn write_frame_continuation<P: Point>(&mut self, points: &[P]) -> Result<()> {
-        if points.is_empty() {
-            return Ok(());
+        let mut sent = 0;
+        while sent < points.len() {
+            sent += self.write_continuation_packet(&points[sent..])?;
         }
+        Ok(())
+    }
 
+    /// Send the next datagram of a **Wave**-mode frame of which `points` remain.
+    /// Returns how many of them it carried.
+    fn write_continuation_packet<P: Point>(&mut self, points: &[P]) -> Result<usize> {
         let bytes_per_sample = P::SIZE_BYTES;
 
         let content_id = IDNFLG_CONTENTID_CHANNELMSG | self.channel_id();
@@ -668,12 +684,7 @@ impl Stream {
         self.points_since_anchor = points_after;
         self.last_chunk_duration_us = duration_us as u64;
 
-        // Continue with remaining points
-        if points_to_send < points.len() {
-            self.write_frame_continuation(&points[points_to_send..])?;
-        }
-
-        Ok(())
+        Ok(points_to_send)
     }
 
     /// Write a frame of points to the DAC and request acknowledgment.
@@ -721,25 +732,59 @@ impl Stream {
         Ok(ack)
     }
 
-    /// Write a frame whose first datagram requests an acknowledgment, without
-    /// waiting for it. Returns the sequence number the acknowledgment carries;
-    /// pass it to [`recv_acknowledge_of`](Self::recv_acknowledge_of).
-    pub(crate) fn write_frame_requesting_ack<P: Point>(&mut self, points: &[P]) -> Result<u16> {
-        if points.is_empty() {
-            return Err(CommunicationError::Protocol(ProtocolError::BufferTooSmall));
+    /// Write a **Wave**-mode frame like [`write_frame`](Self::write_frame), but
+    /// ask `proceed` before every datagram and stop when it says no.
+    ///
+    /// With `request_ack` the first datagram requests an acknowledgment. This
+    /// does not wait for it: pass the returned sequence number to
+    /// [`recv_acknowledge_of`](Self::recv_acknowledge_of).
+    pub(crate) fn write_wave_while<P: Point>(
+        &mut self,
+        points: &[P],
+        request_ack: bool,
+        proceed: &mut dyn FnMut() -> bool,
+    ) -> PartialWrite {
+        let mut write = PartialWrite {
+            first_seq: None,
+            points: 0,
+            ok: true,
+        };
+        if points.is_empty() || !proceed() {
+            return write;
         }
 
         let mut padded = Vec::new();
-        let points = self.prepare_points(points, &mut padded)?;
-
-        if self.frame_mode == FrameMode::Frame {
-            return self.write_frame_fragmented(points, IDNCMD_RT_CNLMSG_ACKREQ);
+        let command = if request_ack {
+            IDNCMD_RT_CNLMSG_ACKREQ
+        } else {
+            IDNCMD_RT_CNLMSG
+        };
+        let first = self
+            .prepare_points(points, &mut padded)
+            .and_then(|all| Ok((all, self.build_and_send_first_packet(all, command)?)));
+        let Ok((all, (first_seq, mut sent))) = first else {
+            write.ok = false;
+            return write;
+        };
+        write.first_seq = Some(first_seq);
+        while sent < all.len() && proceed() {
+            match self.write_continuation_packet(&all[sent..]) {
+                Ok(more) => sent += more,
+                Err(_) => {
+                    write.ok = false;
+                    break;
+                }
+            }
         }
+        // Padding repeats the last point, so it does not count.
+        write.points = sent.min(points.len());
+        write
+    }
 
-        let (ack_seq, points_sent) =
-            self.build_and_send_first_packet(points, IDNCMD_RT_CNLMSG_ACKREQ)?;
-        self.write_frame_continuation(&points[points_sent..])?;
-        Ok(ack_seq)
+    /// How far the timestamp of the next chunk lies in the future.
+    pub(crate) fn ahead_of_time(&self) -> Duration {
+        Duration::from_micros(self.current_timestamp_us())
+            .saturating_sub(self.connect_time.elapsed())
     }
 
     /// Validate inputs, pad points if needed, and update pre-frame state.

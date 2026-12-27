@@ -16,7 +16,7 @@ use laser_dac::receiver::{
 use laser_dac::types::DacType;
 use laser_dac::{
     BackendKind, Dac, DacBackend, DacInfo, FifoBackend, Frame, FrameSessionConfig, IdnBackend,
-    LaserPoint,
+    LaserPoint, WriteOutcome,
 };
 
 const PPS: u32 = 30_000;
@@ -221,24 +221,42 @@ fn lit(n: usize) -> Vec<LaserPoint> {
     vec![LaserPoint::new(0.5, -0.25, 65535, 65535, 65535, 65535); n]
 }
 
+/// Write until the backend takes the points.
+fn write(backend: &mut IdnBackend, points: &[LaserPoint]) {
+    let give_up = Instant::now() + Duration::from_secs(10);
+    while backend.try_write_points(PPS, points).unwrap() == WriteOutcome::WouldBlock {
+        assert!(Instant::now() < give_up, "the backend took no points");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn write_lit(backend: &mut IdnBackend, chunks: usize) {
     for _ in 0..chunks {
-        let _ = backend.try_write_points(PPS, &lit(179)).unwrap();
+        write(backend, &lit(179));
         thread::sleep(Duration::from_millis(6));
     }
 }
 
-fn playing(addr: SocketAddr) -> IdnBackend {
+fn count_lit(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::Lit { .. }))
+        .count()
+}
+
+/// A backend at `addr` whose light has reached `projector`.
+fn playing(addr: SocketAddr, projector: &Projector) -> IdnBackend {
     let mut backend = backend_for(addr);
     backend.connect().unwrap();
     write_lit(&mut backend, 5);
+    projector.wait_for(|e| count_lit(e) >= 5);
     backend
 }
 
 #[test]
 fn stop_then_disconnect_goes_dark_before_the_close() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
+    let mut backend = playing(projector.addr, &projector);
     backend.stop().unwrap();
     backend.disconnect().unwrap();
     projector.assert_dark_then_closed();
@@ -247,7 +265,7 @@ fn stop_then_disconnect_goes_dark_before_the_close() {
 #[test]
 fn disconnect_without_stop_goes_dark_before_the_close() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
+    let mut backend = playing(projector.addr, &projector);
     backend.disconnect().unwrap();
     projector.assert_dark_then_closed();
 }
@@ -255,7 +273,7 @@ fn disconnect_without_stop_goes_dark_before_the_close() {
 #[test]
 fn drop_goes_dark_before_it_returns() {
     let projector = Projector::new();
-    drop(playing(projector.addr));
+    drop(playing(projector.addr, &projector));
     projector.assert_dark_then_closed();
 }
 
@@ -264,7 +282,7 @@ fn drop_goes_dark_before_it_returns() {
 #[test]
 fn drop_waits_until_the_projector_confirmed_dark() {
     let projector = Projector::new();
-    drop(playing(projector.addr));
+    drop(playing(projector.addr, &projector));
     let events = projector.events.lock().unwrap().clone();
     let dark = dark_us_at_end(events.strip_suffix(&[Event::Closed]).unwrap_or(&events));
     assert!(dark >= DARK_ENOUGH_US, "only {dark} us when drop returned");
@@ -290,7 +308,7 @@ fn ending_a_frame_session_goes_dark_before_the_close() {
 #[test]
 fn stop_alone_goes_dark_and_output_can_resume() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
+    let mut backend = playing(projector.addr, &projector);
     backend.stop().unwrap();
     projector.wait_for(|e| dark_us_at_end(e) >= DARK_ENOUGH_US);
     write_lit(&mut backend, 3);
@@ -303,7 +321,7 @@ fn stop_alone_goes_dark_and_output_can_resume() {
 #[test]
 fn dark_points_stay_at_the_last_position() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
+    let mut backend = playing(projector.addr, &projector);
     backend.disconnect().unwrap();
     let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
     let mut lit_at = None;
@@ -323,8 +341,10 @@ fn dark_points_stay_at_the_last_position() {
 #[test]
 fn disconnect_while_a_long_chunk_is_being_sent_goes_dark() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
-    let _ = backend.try_write_points(PPS, &lit(3_000)).unwrap();
+    let mut backend = playing(projector.addr, &projector);
+    let before = count_lit(&projector.events.lock().unwrap());
+    write(&mut backend, &lit(3_000));
+    projector.wait_for(|e| count_lit(e) > before);
     backend.disconnect().unwrap();
     projector.assert_dark_then_closed();
 }
@@ -332,7 +352,7 @@ fn disconnect_while_a_long_chunk_is_being_sent_goes_dark() {
 #[test]
 fn reconnect_right_after_disconnect_plays_again() {
     let projector = Projector::new();
-    let mut backend = playing(projector.addr);
+    let mut backend = playing(projector.addr, &projector);
     backend.disconnect().unwrap();
     projector.assert_dark_then_closed();
     backend.connect().unwrap();
@@ -345,7 +365,7 @@ fn reconnect_right_after_disconnect_plays_again() {
 #[test]
 fn several_outputs_all_go_dark() {
     let projectors: Vec<_> = (0..8).map(|_| Projector::new()).collect();
-    let mut backends: Vec<_> = projectors.iter().map(|p| playing(p.addr)).collect();
+    let mut backends: Vec<_> = projectors.iter().map(|p| playing(p.addr, p)).collect();
     for backend in &mut backends {
         backend.stop().unwrap();
     }
@@ -363,7 +383,7 @@ fn several_outputs_all_go_dark() {
 fn dark_points_outlast_a_gap_in_the_link() {
     let projector = Projector::new();
     let link = Link::new(projector.addr, |t| t < Duration::from_millis(80));
-    let mut backend = playing(link.addr);
+    let mut backend = playing(link.addr, &projector);
     link.armed.store(true, Ordering::SeqCst);
     backend.stop().unwrap();
     backend.disconnect().unwrap();
@@ -376,7 +396,7 @@ fn dark_points_outlast_a_gap_in_the_link() {
 fn stop_keeps_sending_dark_points_until_the_projector_answers() {
     let projector = Projector::new();
     let link = Link::new(projector.addr, |t| t < Duration::from_millis(400));
-    let mut backend = playing(link.addr);
+    let mut backend = playing(link.addr, &projector);
     link.armed.store(true, Ordering::SeqCst);
     backend.stop().unwrap();
     projector.wait_for(|e| dark_us_at_end(e) >= DARK_ENOUGH_US);
@@ -387,7 +407,7 @@ fn stop_keeps_sending_dark_points_until_the_projector_answers() {
 fn closing_does_not_hang_on_a_dead_or_slow_projector() {
     let dead = Projector::new();
     let link = Link::new(dead.addr, |_| true);
-    let mut backend = playing(link.addr);
+    let mut backend = playing(link.addr, &dead);
     link.armed.store(true, Ordering::SeqCst);
     let start = Instant::now();
     backend.stop().unwrap();
