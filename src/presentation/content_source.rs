@@ -49,8 +49,8 @@ pub(crate) trait FifoContentSource: Send {
     /// `commit_written`. Used by shared arm/disarm lifecycle handling.
     fn discard_cached(&mut self);
 
-    /// Take the light out of the cached slice, which stays cached. For an
-    /// adapter that keeps retrying a write while a cut is requested.
+    /// Take the light out of the cached slice, which stays cached. Adapters
+    /// call it right before a write when a cut was requested meanwhile.
     fn blank_cached(&mut self) {}
 
     /// Reserve working-buffer capacity for `n` points.
@@ -120,6 +120,10 @@ pub(crate) trait FrameContentSource: Send {
     /// Drop the cache without recording a write. Used by shared arm/disarm
     /// lifecycle handling.
     fn discard_cached(&mut self);
+
+    /// Take the light out of the cached slice, which stays cached. Adapters
+    /// call it right before a write when a cut was requested meanwhile.
+    fn blank_cached(&mut self) {}
 
     /// Reset derived state on reconnect.
     fn on_reconnect(&mut self, info: &DacInfo);

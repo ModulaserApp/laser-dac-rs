@@ -114,7 +114,9 @@ output is retried verbatim until the DAC accepts it.
 
 A frame that takes long to draw can be replaced before its end with
 `session.cut_to(frame)`: the beam goes dark, travels to the new frame and draws it.
-Only the points the DAC already has still play.
+Points the backend has already accepted still play, those in queues inside the library
+included. How much that can be is in the documentation of `cut_to`, per output type.
+It is not an emergency stop: disarm for that.
 
 For advanced output-space processing on that final presented sequence, install
 an [`OutputFilter`](https://docs.rs/laser-dac/latest/laser_dac/trait.OutputFilter.html)

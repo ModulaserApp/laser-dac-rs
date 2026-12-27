@@ -176,8 +176,13 @@ impl PresentationEngine {
         self.cut_start = start;
     }
 
-    /// How many points at the start of the last chunk or hardware frame are
-    /// the hold and travel of a cut.
+    pub(crate) fn cut_is_waiting(&self) -> bool {
+        self.cut
+    }
+
+    /// How many points at the start of the last chunk or hardware frame must
+    /// be dark: the hold and travel of a cut, and the idle point after a cut
+    /// to an empty frame.
     pub(crate) fn dark_prefix(&self) -> usize {
         self.dark_prefix
     }
@@ -278,6 +283,8 @@ impl PresentationEngine {
             if self.parked {
                 if self.pending_base.as_ref().is_none_or(Frame::is_empty) {
                     self.pending_base = None;
+                    // Also what a filter still holds from before, however long.
+                    self.dark_prefix = max_points;
                     buffer[written..max_points].fill(self.idle_blank);
                     return max_points;
                 }
@@ -334,8 +341,21 @@ impl PresentationEngine {
     /// On self-loop (no pending): computes `transition_fn(A.last, A.first)`,
     /// composes `[transition | A_points]` (or coalesced).
     pub fn compose_hardware_frame(&mut self, pps: u32) -> &[LaserPoint] {
+        self.compose_drawable(pps);
+        // A small frame, or one that fills the device, has no room for all of a
+        // cut's travel. The rest of the darkness goes to the frames after it.
+        let dark = self.cut_travel_left.min(self.drawable.len());
+        self.cut_travel_left -= dark;
+        self.dark_prefix = if self.parked {
+            self.drawable.len()
+        } else {
+            dark
+        };
+        &self.drawable
+    }
+
+    fn compose_drawable(&mut self, pps: u32) {
         let transition_context = TransitionContext { pps };
-        self.dark_prefix = 0;
         if let Some((frame, travel)) = self.take_cut(&transition_context) {
             self.drawable.clear();
             self.drawable.extend_from_slice(&travel);
@@ -345,13 +365,11 @@ impl PresentationEngine {
             }
             self.frame_swap_transition_len = travel.len();
             self.clamp_to_capacity();
-            // A frame that fills the device pushes the travel out. The beam then
-            // jumps to it, so it stays dark for as long as the travel took.
-            self.dark_prefix = travel.len().min(self.drawable.len());
+            self.cut_travel_left = travel.len();
             self.frame_swap_composed_pps = Some(pps);
             self.current_base = Some(frame);
             self.drawable_dirty = true;
-            return &self.drawable;
+            return;
         }
         if let Some(pending) = self.pending_base.take() {
             // Frame change: A→B transition.
@@ -391,7 +409,7 @@ impl PresentationEngine {
             self.current_base = Some(pending);
             self.drawable_dirty = true;
 
-            return &self.drawable;
+            return;
         }
 
         // No pending: self-loop for current frame. Runtime PPS participates in
@@ -399,8 +417,6 @@ impl PresentationEngine {
         if self.drawable_dirty || self.frame_swap_composed_pps != Some(pps) {
             self.refresh_drawable_for_frame_swap(&transition_context);
         }
-
-        &self.drawable
     }
 
     /// Rebuild drawable for frame-swap: includes self-loop transition.

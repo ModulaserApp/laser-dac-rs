@@ -359,22 +359,56 @@ impl FrameSession {
     /// The next slice made for the device holds the beam where the last one it
     /// accepted ended, travels to the first point of `frame` as the session's
     /// [`TransitionFn`] plans, and draws `frame` from there. All of the way is
-    /// dark, whatever the plan says. No color that the color delay still held
-    /// comes out, nor one that the output filter held, for a filter that holds
-    /// fewer than 8 points back. An empty `frame` travels to the idle point.
+    /// dark, whatever the plan says. An empty `frame` travels to the idle point
+    /// and stays there dark.
     ///
-    /// What the device already has still plays:
+    /// # What can still come out lit
     ///
-    /// - FIFO devices play what they hold, up to the session's target buffer.
-    ///   A slice they have refused so far is sent dark. A LaserCube on USB
-    ///   takes nothing while it is disarmed; the cut then applies when it is
-    ///   armed.
-    /// - Frame-swap devices (Helios) play the frames they hold to the end.
-    ///   They always take a new frame next, so all this adds is that the way
-    ///   to it is dark. For a frame that fills the device, that is the first
-    ///   part of the frame itself. A frame they have refused so far is still
-    ///   sent, dark, and plays for its own length, which at a very low rate is
-    ///   long.
+    /// **This is not an emergency stop.** For that, disarm, and have a hardware
+    /// interlock.
+    ///
+    /// Everything the backend had accepted when this returns still comes out,
+    /// and so does the write that is under way at that moment. What it has not
+    /// accepted goes out dark. No color comes out that the color delay still
+    /// held, nor one that the output filter held, if it holds fewer than 8
+    /// points back. After a cut to an empty `frame` it can hold any number for
+    /// as long as the output stays there.
+    ///
+    /// Backends have queues of their own, which this does not empty. At most:
+    ///
+    /// | Output | Accepted points that still play |
+    /// | --- | --- |
+    /// | Ether Dream | 80 ms |
+    /// | LaserCube Wi-Fi | 120 ms. If the link stalls, the library's queue can grow to twice the device's buffer (12,000 points for one of 6,000), on top of what the device holds |
+    /// | IDN | 8 packets of up to 10 ms in the library, and what the projector buffers. If 3 acknowledgements in a row fail to arrive, about 30 packets |
+    /// | AVB, oscilloscope | 50 ms, and what the audio device buffers. The library's queue holds at most 200 ms (AVB) or 100 ms, at least 4,096 samples (oscilloscope) |
+    /// | LaserCube USB | One write of 512 points and the device's ring, 768 points on the one measured: 43 ms at 30,000 points a second |
+    /// | Helios | Two frames of up to 4,095 points: 0.27 s at 30,000 points a second, 0.82 s at 10,000 |
+    /// | ShowNET, custom backends | What they queue, which the library cannot see; for a frame-swap device count on three frames |
+    ///
+    /// These are amounts of light, not deadlines. Points that wait in a queue
+    /// while a link stalls come out when it recovers. A LaserCube on Wi-Fi is
+    /// given up only after 6 s, so its old light can appear seconds later.
+    ///
+    /// AVB and the oscilloscope resample to the audio rate, which blends the
+    /// last lit color into the first two or three dark points.
+    ///
+    /// # Where the way starts
+    ///
+    /// The start is a position as it went into the output filter; one that
+    /// moves points is not undone. It is the last point that was accepted, with
+    /// two exceptions, both in the dark: a Helios leaves out the last point of
+    /// a frame of 45, 109, 173, … points, and some Ether Dream firmware keeps
+    /// part of a slice it refuses, so that the beam jumps back when the whole
+    /// slice is sent again.
+    ///
+    /// A LaserCube on USB takes nothing while it is disarmed; the cut then
+    /// applies when it is armed. A frame that a frame-swap device has refused
+    /// so far is still sent, dark, and plays for its own length, which at a
+    /// very low rate is long. If the new frame leaves no room for the way to
+    /// it, the beam jumps, and stays dark for as long as the way would take.
+    ///
+    /// # Using it
     ///
     /// A cut that was made is not made again after a disarm: arming goes on
     /// within `frame`, as it does with any frame. Around a disarm, cut to a

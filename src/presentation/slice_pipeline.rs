@@ -325,12 +325,13 @@ impl SlicePipeline {
     /// [`FrameContentSource`] impls: reset engine + color delay + cache,
     /// re-pend the most recent frame, fire the filter `Reconnect` reset.
     fn replay_after_reconnect(&mut self) {
+        // Also one that waits behind a frame submitted after it.
+        let cut = self.last_was_cut || self.engine.cut_is_waiting();
         self.reset_engine();
         self.reset_color_delay();
         self.last_point = None;
         if let Some(frame) = self.last_pending_frame.clone() {
-            if self.last_was_cut {
-                // The cut may not have been made before the link dropped.
+            if cut {
                 self.engine.cut_to(frame);
             } else {
                 self.engine.set_pending(frame);
@@ -416,6 +417,10 @@ impl FrameContentSource for SlicePipeline {
 
     fn discard_cached(&mut self) {
         self.invalidate();
+    }
+
+    fn blank_cached(&mut self) {
+        SlicePipeline::blank_cached(self);
     }
 
     fn on_reconnect(&mut self, _info: &DacInfo) {

@@ -1,7 +1,8 @@
 //! `FrameSession::cut_to`: replacing the frame that is playing before its end.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::backend::{BackendKind, DacBackend, FifoBackend, FrameSwapBackend, WriteOutcome};
@@ -10,13 +11,18 @@ use crate::config::IdlePolicy;
 use crate::device::{DacCapabilities, DacInfo, DacType, OutputModel};
 use crate::error::Result as DacResult;
 use crate::point::LaserPoint;
-use crate::presentation::content_source::{FifoContentSource, FrameContentSource};
+use crate::presentation::content_source::{
+    ContentSourceKind, FifoContentSource, FrameContentSource,
+};
 use crate::presentation::driver;
 use crate::presentation::engine::PresentationEngine;
+use crate::presentation::output_model::{
+    LoopCtx, PreciseWait, ShutterState, StepOutcome, SystemClock,
+};
 use crate::presentation::slice_pipeline::SlicePipeline;
 use crate::presentation::{
-    duration_to_points, Frame, FrameSession, FrameSessionConfig, OutputFilter, OutputFilterContext,
-    TransitionFn, TransitionPlan,
+    duration_to_points, Frame, FrameSession, FrameSessionConfig, FrameSessionMetrics, OutputFilter,
+    OutputFilterContext, TransitionFn, TransitionPlan,
 };
 use crate::session::SessionControl;
 
@@ -72,22 +78,26 @@ fn joining_travel() -> TransitionFn {
     Box::new(|_, _, _| TransitionPlan::Coalesce)
 }
 
-/// Lets every point out two points later, as a smoothing filter does.
-#[derive(Default)]
-struct TwoLate([LaserPoint; 2]);
+/// Lets every point out some points later, as a smoothing filter does.
+struct Late(VecDeque<LaserPoint>);
 
-impl OutputFilter for TwoLate {
+impl Late {
+    fn by(points: usize) -> Self {
+        Self(vec![LaserPoint::default(); points].into())
+    }
+}
+
+impl OutputFilter for Late {
     fn filter(&mut self, points: &mut [LaserPoint], _: &OutputFilterContext) {
         for point in points {
-            let [first, second] = self.0;
-            self.0 = [second, *point];
-            *point = first;
+            self.0.push_back(*point);
+            *point = self.0.pop_front().unwrap();
         }
     }
 }
 
 fn pipeline(travel: TransitionFn, delay: Duration, filter: bool) -> SlicePipeline {
-    let filter = filter.then(|| Box::new(TwoLate::default()) as Box<dyn OutputFilter>);
+    let filter = filter.then(|| Box::new(Late::by(2)) as Box<dyn OutputFilter>);
     let idle = IdlePolicy::Park { x: 0.9, y: 0.9 };
     SlicePipeline::new(PresentationEngine::new(travel), delay, filter, idle, 0)
 }
@@ -435,6 +445,15 @@ fn a_reconnect_after_a_cut_starts_with_the_new_frame() {
     pipeline.set_pending(new_frame());
     let next = produce(&mut pipeline, 300, 50, 30_000);
     assert!(next.iter().any(|p| p.g > 0), "it is not stuck on nothing");
+
+    // Disarmed, a device takes nothing, so the cut still waits behind a frame
+    // that was submitted after it.
+    pipeline.cut_to(old_frame());
+    pipeline.set_pending(new_frame());
+    FifoContentSource::on_reconnect(&mut pipeline, &info);
+    let after = produce(&mut pipeline, 200, 50, 30_000);
+    assert!(after.iter().all(|p| p.r == 0));
+    assert!(after[..150].iter().all(is_dark) && after[150..].iter().any(|p| p.g > 0));
 }
 
 #[test]
@@ -470,6 +489,52 @@ fn a_frame_swap_cut_to_a_full_size_frame_is_dark_for_as_long() {
     assert_eq!(next.len(), 60);
     assert!(next.iter().all(|p| p.r == 0));
     assert!(next.iter().take_while(|p| is_dark(p)).count() >= 15);
+}
+
+/// The way of a cut can be longer than a hardware frame, and a filter longer
+/// than what is left of it.
+#[test]
+fn small_hardware_frames_stay_dark_until_the_old_colours_are_gone() {
+    for (late, new) in [
+        (7, Frame::new(Vec::new())),
+        (30, Frame::new(Vec::new())),
+        (7, new_frame()),
+    ] {
+        let mut pipeline = SlicePipeline::new(
+            PresentationEngine::new(joining_travel()),
+            Duration::ZERO,
+            Some(Box::new(Late::by(late))),
+            IdlePolicy::Blank,
+            0,
+        );
+        pipeline.set_frame_capacity(Some(4));
+        pipeline.set_pending(old_frame());
+        for _ in 0..12 {
+            pipeline.produce_frame_swap(30_000, true);
+            FrameContentSource::commit_written(&mut pipeline, 0, true);
+        }
+        pipeline.cut_to(new);
+        for _ in 0..20 {
+            let frame = pipeline.produce_frame_swap(30_000, true);
+            assert!(frame.iter().all(|p| p.r == 0), "a filter of {late}");
+            FrameContentSource::commit_written(&mut pipeline, 0, true);
+        }
+    }
+}
+
+#[test]
+fn a_parked_chunk_is_dark_whatever_the_filter_still_holds() {
+    let mut pipeline = SlicePipeline::new(
+        PresentationEngine::new(joining_travel()),
+        Duration::ZERO,
+        Some(Box::new(Late::by(200))),
+        IdlePolicy::Blank,
+        0,
+    );
+    pipeline.set_pending(old_frame());
+    produce(&mut pipeline, 300, 50, 30_000);
+    pipeline.cut_to(Frame::new(Vec::new()));
+    assert!(produce(&mut pipeline, 600, 50, 30_000).iter().all(is_dark));
 }
 
 /// A fingerprint of what the library made of random frames, rates, delays,
@@ -542,30 +607,53 @@ fn caps(output_model: OutputModel) -> DacCapabilities {
     }
 }
 
-/// A device that takes points as fast as it plays them, and refuses red ones
-/// for as long as it is told to.
+/// Where a session stands still until the test answers.
+#[derive(Debug, PartialEq)]
+enum At {
+    /// A frame-swap device is asked whether it is ready.
+    Ready,
+    /// The slice is made and about to be written.
+    Composed,
+    /// The device is given these points. The answer is whether it takes them.
+    Write(Vec<LaserPoint>),
+}
+
+#[derive(Clone)]
+struct Stops {
+    reached: mpsc::Sender<At>,
+    answers: Arc<Mutex<mpsc::Receiver<bool>>>,
+}
+
+impl Stops {
+    fn at(&self, place: At) -> bool {
+        // The test is over once it no longer answers.
+        self.reached.send(place).is_err() || self.answers.lock().unwrap().recv().unwrap_or(true)
+    }
+}
+
+struct SteppedFilter(Stops, Late);
+
+impl OutputFilter for SteppedFilter {
+    fn filter(&mut self, points: &mut [LaserPoint], context: &OutputFilterContext) {
+        self.1.filter(points, context);
+        self.0.at(At::Composed);
+    }
+}
+
+/// Never full as far as the pacing can tell, so that every step makes a slice.
 struct Device {
     caps: DacCapabilities,
     estimator: SoftwareDecayEstimator,
-    ready_at: Instant,
-    refuses_red: Arc<AtomicBool>,
-    writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
+    stops: Stops,
 }
 
 impl Device {
-    fn write(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        if self.refuses_red.load(Ordering::SeqCst) && points.iter().any(|p| p.r > 0) {
-            return Ok(WriteOutcome::WouldBlock);
-        }
-        let play = Duration::from_secs_f64(points.len() as f64 / f64::from(pps));
-        self.estimator
-            .record_send(Instant::now(), points.len() as u64, pps);
-        self.ready_at = Instant::now() + play;
-        if self.caps.output_model == OutputModel::BlockingFifo {
-            std::thread::sleep(play);
-        }
-        self.writes.lock().unwrap().push(points.to_vec());
-        Ok(WriteOutcome::Written)
+    fn write(&mut self, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        Ok(if self.stops.at(At::Write(points.to_vec())) {
+            WriteOutcome::Written
+        } else {
+            WriteOutcome::WouldBlock
+        })
     }
 }
 
@@ -594,8 +682,8 @@ impl DacBackend for Device {
 }
 
 impl FifoBackend for Device {
-    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        self.write(pps, points)
+    fn try_write_points(&mut self, _pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        self.write(points)
     }
     fn estimator(&self) -> &dyn BufferEstimator {
         &self.estimator
@@ -607,17 +695,21 @@ impl FrameSwapBackend for Device {
         4095
     }
     fn is_ready_for_frame(&mut self) -> bool {
-        Instant::now() >= self.ready_at
+        self.stops.at(At::Ready);
+        true
     }
-    fn write_frame(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        self.write(pps, points)
+    fn write_frame(&mut self, _pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        self.write(points)
     }
 }
 
-struct Running {
+/// A real session that the test takes from one [`At`] to the next. Between two
+/// of them the test runs and the session does not.
+struct Stepped {
+    // Dropped first, so that a session that stands still runs on and ends.
+    answers: mpsc::Sender<bool>,
+    reached: mpsc::Receiver<At>,
     session: FrameSession,
-    refuses_red: Arc<AtomicBool>,
-    writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
 }
 
 const MODELS: [OutputModel; 4] = [
@@ -627,104 +719,313 @@ const MODELS: [OutputModel; 4] = [
     OutputModel::UsbFrameSwap,
 ];
 
-impl Running {
-    /// A session that draws a red frame of ten seconds.
-    fn start(model: OutputModel) -> Self {
-        let device = Device {
-            caps: caps(model.clone()),
-            estimator: SoftwareDecayEstimator::new(),
-            ready_at: Instant::now(),
-            refuses_red: Arc::default(),
-            writes: Arc::default(),
+impl Stepped {
+    /// Slices are 20 points, less than a hold and a travel.
+    fn start(model: &OutputModel) -> Self {
+        let (reached_tx, reached) = mpsc::channel();
+        let (answers, answers_rx) = mpsc::channel();
+        let stops = Stops {
+            reached: reached_tx,
+            answers: Arc::new(Mutex::new(answers_rx)),
         };
-        let (refuses_red, writes) = (Arc::clone(&device.refuses_red), Arc::clone(&device.writes));
-        let backend = if model == OutputModel::UsbFrameSwap {
+        let device = Device {
+            caps: DacCapabilities {
+                max_points_per_chunk: 20,
+                ..caps(model.clone())
+            },
+            estimator: SoftwareDecayEstimator::new(),
+            stops: stops.clone(),
+        };
+        let backend = if *model == OutputModel::UsbFrameSwap {
             BackendKind::frame_swap(Box::new(device)).unwrap()
         } else {
             BackendKind::fifo(Box::new(device)).unwrap()
         };
-        let config = FrameSessionConfig::new(30_000).with_transition_fn(holding_travel());
+        let config = FrameSessionConfig::new(30_000)
+            .with_transition_fn(holding_travel())
+            .with_color_delay(Duration::from_micros(100))
+            .with_output_filter(Box::new(SteppedFilter(stops, Late::by(2))));
         let session = FrameSession::start(backend, config, None).unwrap();
         session.control().arm().unwrap();
-        session.send_frame(Frame::new(vec![red(0.0, 0.0); 300_000]));
-        let running = Self {
+        Self {
+            answers,
+            reached,
             session,
-            refuses_red,
-            writes,
-        };
-        running.wait_for("red", |writes| writes.iter().flatten().any(|p| p.r > 0));
-        running
+        }
     }
 
-    fn wait_for(&self, what: &str, done: impl Fn(&[Vec<LaserPoint>]) -> bool) {
-        let started = Instant::now();
-        while !done(&self.writes.lock().unwrap()) {
-            assert!(started.elapsed() < Duration::from_secs(5), "no {what}");
-            std::thread::sleep(Duration::from_millis(1));
+    fn next(&self) -> At {
+        let place = self.reached.recv_timeout(Duration::from_secs(10));
+        place.expect("the session goes on")
+    }
+
+    fn answer(&self, takes_it: bool) {
+        self.answers.send(takes_it).unwrap();
+    }
+
+    /// Goes on until `found`, and stays there.
+    fn run_to(&self, found: impl Fn(&At) -> bool) -> At {
+        for _ in 0..2_000 {
+            let place = self.next();
+            if found(&place) {
+                return place;
+            }
+            self.answer(true);
+        }
+        panic!("it never gets there");
+    }
+
+    /// The points of the next writes, all taken.
+    fn writes(&self, count: usize) -> Vec<LaserPoint> {
+        let mut points = Vec::new();
+        for _ in 0..count {
+            let At::Write(written) = self.run_to(|at| matches!(at, At::Write(_))) else {
+                unreachable!()
+            };
+            points.extend(written);
+            self.answer(true);
+        }
+        points
+    }
+}
+
+/// A line drawn to and fro for `points` points, in a red of its own.
+fn to_and_fro(points: usize, y: f32, red: u16) -> Frame {
+    let place = |i: usize| (i % 56).min(56 - i % 56);
+    Frame::new(
+        (0..points)
+            .map(|i| LaserPoint::new(STEP * place(i) as f32 - 0.7, y, red, 0, 0, red))
+            .collect(),
+    )
+}
+
+/// Longer than the startup blanking and many slices, so that what follows the
+/// first red write is red as well.
+fn long_red_frame() -> Frame {
+    to_and_fro(2_000, 0.5, FULL)
+}
+
+fn is_red_write(at: &At) -> bool {
+    matches!(at, At::Write(points) if points.iter().any(|p| p.r > 0))
+}
+
+#[test]
+fn a_cut_shows_the_new_frame_after_the_hold_on_every_kind_of_dac() {
+    for model in MODELS {
+        let session = Stepped::start(&model);
+        session.session.send_frame(long_red_frame());
+        session.run_to(is_red_write);
+        session.session.cut_to(new_frame());
+        session.answer(true);
+        let after = session.writes(20);
+        assert!(after.iter().all(|p| p.r == 0), "{model:?}");
+        let lit = after.iter().position(|p| p.g > 0).expect("the new frame");
+        assert!(lit >= 15, "{model:?}: lit after {lit}");
+    }
+}
+
+/// The driver has looked for a new frame and found none. Whatever the session
+/// does until it writes, the write is dark.
+#[test]
+fn a_cut_reaches_the_very_next_write_from_anywhere_before_it() {
+    for model in MODELS {
+        for place in [At::Ready, At::Composed] {
+            if place == At::Ready && model != OutputModel::UsbFrameSwap {
+                continue;
+            }
+            let session = Stepped::start(&model);
+            session.session.send_frame(long_red_frame());
+            session.run_to(is_red_write);
+            session.answer(true);
+            session.run_to(|at| *at == place);
+            session.session.cut_to(Frame::new(Vec::new()));
+            session.answer(true);
+            let after = session.writes(20);
+            assert!(after.iter().all(is_dark), "{model:?} at {place:?}");
         }
     }
 }
 
 #[test]
-fn a_session_cuts_a_long_frame_on_every_kind_of_dac() {
+fn a_slice_that_was_refused_goes_out_dark_after_a_cut() {
     for model in MODELS {
-        let running = Running::start(model.clone());
-        let before = running.writes.lock().unwrap().len();
-        running.session.cut_to(new_frame());
-        running.wait_for("green", |writes| writes.iter().flatten().any(|p| p.g > 0));
-        let writes = running.writes.lock().unwrap();
-        let late = &writes[before..];
-        let red_writes = late.iter().filter(|w| w.iter().any(|p| p.r > 0)).count();
-        assert!(red_writes <= 1, "{model:?}: {red_writes} writes still red");
-        let points = late.concat();
-        if let Some(last_red) = points.iter().rposition(|p| p.r > 0) {
-            let dark = points[last_red + 1..].iter().take_while(|p| is_dark(p));
-            assert!(dark.count() >= 15, "{model:?}");
+        let session = Stepped::start(&model);
+        session.session.send_frame(long_red_frame());
+        session.run_to(is_red_write);
+        session.answer(false);
+        session.run_to(is_red_write);
+        session.session.cut_to(new_frame());
+        session.answer(false);
+        let after = session.writes(20);
+        assert!(after.iter().all(|p| p.r == 0), "{model:?}");
+        assert!(after.iter().any(|p| p.g > 0), "{model:?}");
+    }
+}
+
+/// `arm()` on an armed session wakes the scheduler and changes nothing. The
+/// refused slice holds the start of the way to the new frame.
+#[test]
+fn an_arm_while_armed_does_not_lose_a_refused_slice() {
+    for model in MODELS {
+        let session = Stepped::start(&model);
+        session.session.send_frame(long_red_frame());
+        session.run_to(is_red_write);
+        session.session.cut_to(new_frame());
+        session.answer(true);
+        let refused = session.run_to(|at| matches!(at, At::Write(_)));
+        session.session.control().arm().unwrap();
+        session.answer(false);
+        let next = session.run_to(|at| matches!(at, At::Write(_)));
+        assert_eq!(next, refused, "{model:?}");
+    }
+}
+
+#[test]
+fn a_frame_sent_right_after_a_cut_still_cuts() {
+    for model in MODELS {
+        let session = Stepped::start(&model);
+        session.session.send_frame(long_red_frame());
+        session.run_to(is_red_write);
+        session.session.cut_to(Frame::new(vec![red(0.5, 0.5)]));
+        session.session.send_frame(new_frame());
+        session.answer(true);
+        let after = session.writes(20);
+        assert!(after.iter().all(|p| p.r == 0), "{model:?}");
+        assert!(after.iter().any(|p| p.g > 0), "{model:?}");
+    }
+}
+
+/// Cuts, frames and repeated arms at random moments, with refused writes.
+/// Every frame has a colour of its own, so old light is recognised.
+#[test]
+fn no_order_of_cuts_and_refusals_lets_old_light_out_or_loses_the_way() {
+    std::thread::scope(|scope| {
+        for model in MODELS {
+            for seed in 1..=4 {
+                let model = model.clone();
+                scope.spawn(move || random_session(&model, seed));
+            }
+        }
+    });
+}
+
+fn random_session(model: &OutputModel, seed: u64) {
+    let what = format!("{model:?}, seed {seed}");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let line = |id: u16, random: &mut dyn FnMut(u64) -> u64| {
+        let length = [1, 3, 30, 120][random(4) as usize];
+        let y = random(1_800) as f32 / 1_000.0 - 0.9;
+        to_and_fro(length, y, id)
+    };
+    let session = Stepped::start(model);
+    session.session.send_frame(line(1, &mut random));
+    session.run_to(is_red_write);
+    // The filter jumps to its first point, so the path counts from here.
+    session.answer(true);
+    let mut at = session.next();
+
+    let mut newest = 1;
+    // Set by a cut: no older frame may show, and the way to the first light.
+    let mut oldest_allowed = 1;
+    let mut dark_way: Option<usize> = None;
+    let mut last: Option<LaserPoint> = None;
+    let mut cuts = 0;
+    for _ in 0..900 {
+        // Before the answer, so that what comes next has to reckon with it.
+        let mut cut = false;
+        for _ in 0..1 + random(2) {
+            match random(7) {
+                0 => {
+                    newest += 1;
+                    let frame = line(newest, &mut random);
+                    let empty = random(4) == 0;
+                    session
+                        .session
+                        .cut_to(if empty { Frame::new(Vec::new()) } else { frame });
+                    cut = true;
+                }
+                1 => {
+                    newest += 1;
+                    session.session.send_frame(line(newest, &mut random));
+                }
+                2 => session.session.control().arm().unwrap(),
+                _ => {}
+            }
+            if cut {
+                oldest_allowed = newest;
+            }
+        }
+        let taken = random(3) != 0;
+        if let (At::Write(points), true) = (&at, taken) {
+            for point in points {
+                if let Some(last) = last {
+                    let wide = step(&last, point);
+                    assert!(wide < 1.01 * STEP, "{what}: a jump of {wide}");
+                }
+                last = Some(*point);
+                if is_dark(point) {
+                    dark_way = dark_way.map(|dark| dark + 1);
+                } else if let Some(dark) = dark_way.take() {
+                    assert!(dark >= 15, "{what}: lit after {dark} points");
+                }
+            }
+        }
+        if cut {
+            cuts += 1;
+            dark_way = Some(0);
+        }
+        session.answer(taken);
+        at = session.next();
+        if let At::Write(points) = &at {
+            let old = points.iter().find(|p| p.r > 0 && p.r < oldest_allowed);
+            assert!(
+                old.is_none(),
+                "{what}: {old:?} after a cut to {oldest_allowed}"
+            );
         }
     }
+    assert!(cuts > 50, "{what}: only {cuts} cuts");
 }
 
-/// The scheduler waits for the time to send, and makes a slice only then.
+/// The wait for the time to send a packet ends for a cut. The slice made after
+/// it would only draw the old frame on, in the dark.
 #[test]
-fn a_cut_during_the_wait_for_a_timed_packet_is_in_that_packet() {
-    let running = Running::start(OutputModel::UdpTimed);
-    let mut late = 0;
-    for _ in 0..20 {
-        let before = running.writes.lock().unwrap().len();
-        running.session.cut_to(new_frame());
-        running.wait_for("green", |writes| {
-            writes[before..].iter().flatten().any(|p| p.g > 0)
-        });
-        let old = |w: &Vec<LaserPoint>| w.iter().any(|p| p.r > 0);
-        late += usize::from(running.writes.lock().unwrap()[before..].iter().any(old));
-        let before = running.writes.lock().unwrap().len();
-        let long = Frame::new(vec![red(0.0, 0.0); 300_000]);
-        running.session.cut_to(long);
-        running.wait_for("red", |writes| {
-            writes[before..].iter().flatten().any(|p| p.r > 0)
-        });
-    }
-    assert!(late <= 10, "{late} of 20 cuts missed the next packet");
-}
-
-/// A device can refuse a slice for seconds. The cut reaches that slice too,
-/// so the old light in it never goes out.
-#[test]
-fn a_session_does_not_wait_to_send_old_light_that_was_refused() {
-    for model in MODELS {
-        let running = Running::start(model.clone());
-        running.refuses_red.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(300));
-        let before = running.writes.lock().unwrap().len();
-        running.session.cut_to(new_frame());
-        let cut = Instant::now();
-        running.wait_for("green", |writes| writes.iter().flatten().any(|p| p.g > 0));
-        assert!(cut.elapsed() < Duration::from_secs(1), "{model:?}");
-        running.refuses_red.store(false, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(50));
-        let writes = running.writes.lock().unwrap();
-        assert!(writes[before..].iter().flatten().all(|p| p.r == 0));
-    }
+fn a_cut_ends_the_wait_for_a_timed_packet() {
+    let (reached, _places) = mpsc::channel();
+    let device = Device {
+        caps: caps(OutputModel::UdpTimed),
+        estimator: SoftwareDecayEstimator::new(),
+        stops: Stops {
+            reached,
+            answers: Arc::new(Mutex::new(mpsc::channel().1)),
+        },
+    };
+    let mut pipeline = pipeline(holding_travel(), Duration::ZERO, false);
+    let (control_tx, control_rx) = mpsc::channel();
+    let control = SessionControl::new(control_tx, Duration::ZERO, 30_000);
+    control.request_cut();
+    let mut context = LoopCtx {
+        backend: &mut BackendKind::fifo(Box::new(device)).unwrap(),
+        source: ContentSourceKind::Fifo(&mut pipeline),
+        control: &control,
+        control_rx: &control_rx,
+        metrics: &FrameSessionMetrics::new(true),
+        shutter_open: &mut ShutterState::Closed,
+        error_sink: &mut |_| {},
+        target_buffer: Duration::ZERO,
+        pps: 30_000,
+        is_armed: true,
+        clock: &SystemClock,
+    };
+    let far_away = Instant::now() + Duration::from_secs(5);
+    let ended = context.sleep_until_precise(far_away, PreciseWait::POLLING);
+    assert!(matches!(ended, Err(StepOutcome::StateChanged)));
 }
 
 /// A request that outlives its frame would darken the first slice of the new
@@ -759,20 +1060,4 @@ fn a_cut_request_never_outlives_the_frame_it_came_with() {
         }
         assert_eq!(outlived, 0, "of {rounds} requests");
     });
-}
-
-#[test]
-fn a_frame_sent_right_after_a_cut_still_cuts() {
-    for model in MODELS {
-        let running = Running::start(model.clone());
-        let before = running.writes.lock().unwrap().len();
-        running.session.cut_to(Frame::new(vec![red(0.5, 0.5)]));
-        running.session.send_frame(new_frame());
-        running.wait_for("green", |writes| writes.iter().flatten().any(|p| p.g > 0));
-        let writes = running.writes.lock().unwrap();
-        let red_writes = writes[before..]
-            .iter()
-            .filter(|w| w.iter().any(|p| p.r > 0));
-        assert!(red_writes.count() <= 2, "{model:?}");
-    }
 }

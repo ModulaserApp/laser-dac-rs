@@ -117,7 +117,13 @@ impl OutputModelAdapter for NetworkFifoAdapter {
             }
         };
 
-        let n = source.produce_chunk(target_points, pps, ctx.is_armed).len();
+        // `arm()` on an armed session ends the wait below without a change of
+        // state. The slice is then still there, and what follows it is made to
+        // continue from its end. A real change has discarded it.
+        let n = match source.cached_slice() {
+            Some(kept) => kept.len(),
+            None => source.produce_chunk(target_points, pps, ctx.is_armed).len(),
+        };
         if n == 0 {
             ctx.sleep_and_mark_activity(Duration::from_millis(1));
             return StepOutcome::Continue;
@@ -129,12 +135,10 @@ impl OutputModelAdapter for NetworkFifoAdapter {
         // sits in e-stop) keeps the backoff and the stall timeout.
         let spin_start = ctx.clock.now();
         let desired_at_start = ctx.control.desired_state();
-        let mut went_dark = false;
         loop {
             // The driver takes the new frame once this slice is accepted.
-            if !went_dark && ctx.control.is_cut_requested() {
+            if ctx.control.is_cut_requested() {
                 source.blank_cached();
-                went_dark = true;
             }
             let outcome = match source.cached_slice() {
                 Some(slice) => ctx.backend.try_write(pps, slice),
