@@ -45,6 +45,9 @@ pub(crate) struct BlockingFifoAdapter {
     /// True while a produced-but-unwritten slice is held in the source cache
     /// (retain-on-`WouldBlock`).
     has_retain: bool,
+    /// Rate that slice was made for. It goes out at this one, because its dark
+    /// points are a time.
+    retained_pps: u32,
 }
 
 impl BlockingFifoAdapter {
@@ -52,6 +55,7 @@ impl BlockingFifoAdapter {
         Self {
             chunk_points: CHUNK_POINTS.min(backend.caps().max_points_per_chunk),
             has_retain: false,
+            retained_pps: 0,
         }
     }
 }
@@ -76,12 +80,14 @@ impl OutputModelAdapter for BlockingFifoAdapter {
             }
         };
 
-        let pps = ctx.pps;
         let chunk = self.chunk_points;
         source.reserve_buf(chunk);
 
         if !self.has_retain {
-            if source.produce_chunk(chunk, pps, ctx.is_armed).is_empty() {
+            if source
+                .produce_chunk(chunk, ctx.pps, ctx.is_armed)
+                .is_empty()
+            {
                 // No content available right now (frame-mode with no frame yet,
                 // or the producer ended). Idle briefly and let the driver's
                 // end-of-stream check run.
@@ -89,6 +95,7 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 return StepOutcome::Continue;
             }
             self.has_retain = true;
+            self.retained_pps = ctx.pps;
         }
 
         // Making the slice, or waiting for the device, took time in which a cut
@@ -102,7 +109,7 @@ impl OutputModelAdapter for BlockingFifoAdapter {
         // device that stops draining as an error, which ends below in a
         // disconnect; stop and disarm are handled once it returns.
         let (n, outcome) = match source.cached_slice() {
-            Some(slice) => (slice.len(), ctx.backend.try_write(pps, slice)),
+            Some(slice) => (slice.len(), ctx.backend.try_write(self.retained_pps, slice)),
             None => {
                 self.has_retain = false;
                 return StepOutcome::Continue;

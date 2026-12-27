@@ -31,6 +31,7 @@ pub(crate) struct UdpTimedAdapter {
     chunk_points: usize,
     /// pps used to compute the current `chunk_duration`; a change here (even
     /// with the chunk size pinned at the clamp) requires a duration recompute.
+    /// Also the rate a retained slice was made for.
     chunk_pps: u32,
     chunk_duration: Duration,
     /// True while a previously-filtered slice is held in `pipeline.cached_slice()`.
@@ -105,9 +106,13 @@ impl OutputModelAdapter for UdpTimedAdapter {
             self.next_send = min_next;
         }
 
-        // pps may have changed during the sleep — re-read from control.
-        let pps = ctx.control.pps();
-        self.recompute_chunk(pps);
+        // pps may have changed during the sleep — re-read from control. A slice
+        // that was refused still goes out at the rate it was made for, because
+        // its dark points are a time.
+        if !self.has_retain {
+            self.recompute_chunk(ctx.control.pps());
+        }
+        let pps = self.chunk_pps;
 
         // The adapter/source pairing is validated once at construction
         // (`for_backend`); this guard keeps any future wiring mistake a
