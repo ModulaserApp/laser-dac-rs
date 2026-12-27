@@ -1317,7 +1317,7 @@ use crate::buffer_estimate::{BufferEstimator, SoftwareDecayEstimator};
 use crate::error::Result as DacResult;
 use crate::session::SessionExit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 #[derive(Debug, Clone)]
 struct RecordedFilterCall {
@@ -5114,4 +5114,162 @@ mod driver_run_virtual_clock {
             "virtual-clock pacing must not block on the real clock, took {wall_elapsed:?}"
         );
     }
+}
+
+/// Connected when `start` looks, gone when the scheduler thread does, as a
+/// network or audio thread of the backend can make it.
+struct GoneAtFirstLookBackend {
+    connected: AtomicBool,
+    /// Tells the test that the scheduler thread looks, and waits for its answer.
+    first_look: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
+    estimator: SoftwareDecayEstimator,
+}
+
+impl DacBackend for GoneAtFirstLookBackend {
+    fn dac_type(&self) -> crate::device::DacType {
+        crate::device::DacType::Custom("ReconnectBlockingFifo".into())
+    }
+    fn caps(&self) -> &crate::device::DacCapabilities {
+        static CAPS: crate::device::DacCapabilities = crate::device::DacCapabilities {
+            pps_min: 1,
+            pps_max: 100000,
+            max_points_per_chunk: 128,
+            output_model: crate::device::OutputModel::BlockingFifo,
+        };
+        &CAPS
+    }
+    fn connect(&mut self) -> DacResult<()> {
+        self.connected.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn disconnect(&mut self) -> DacResult<()> {
+        self.connected.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+    fn is_connected(&self) -> bool {
+        if std::thread::current().name() == Some("laser-frame-scheduler") {
+            if let Some((looks, go_on)) = self.first_look.lock().unwrap().take() {
+                looks.send(()).unwrap();
+                let _ = go_on.recv();
+                self.connected.store(false, Ordering::SeqCst);
+            }
+        }
+        self.connected.load(Ordering::SeqCst)
+    }
+    fn stop(&mut self) -> DacResult<()> {
+        Ok(())
+    }
+    fn set_shutter(&mut self, _: bool) -> DacResult<()> {
+        Ok(())
+    }
+}
+
+impl FifoBackend for GoneAtFirstLookBackend {
+    fn try_write_points(
+        &mut self,
+        _pps: u32,
+        points: &[LaserPoint],
+    ) -> DacResult<crate::backend::WriteOutcome> {
+        self.writes.lock().unwrap().push(points.to_vec());
+        Ok(crate::backend::WriteOutcome::Written)
+    }
+
+    fn estimator(&self) -> &dyn BufferEstimator {
+        &self.estimator
+    }
+}
+
+type Writes = Arc<Mutex<Vec<Vec<LaserPoint>>>>;
+
+/// Starts a session whose backend is gone when the scheduler thread first
+/// looks, and arms it just before.
+fn start_gone_at_first_look(config: FrameSessionConfig) -> (FrameSession, Writes) {
+    use crate::device::{DacInfo, DacType};
+
+    let (looks, is_looking) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel();
+    let writes: Writes = Arc::default();
+    let backend = GoneAtFirstLookBackend {
+        connected: false.into(),
+        first_look: Mutex::new(Some((looks, wait))),
+        writes: writes.clone(),
+        estimator: SoftwareDecayEstimator::new(),
+    };
+    let info = DacInfo {
+        id: "reconnectblockingfifo:10.0.0.99".to_string(),
+        name: "Reconnect BlockingFifo".to_string(),
+        kind: DacType::Custom("ReconnectBlockingFifo".to_string()),
+        caps: backend.caps().clone(),
+    };
+    let writes_of_replacement = writes.clone();
+    let device = crate::stream::Dac::new(info, BackendKind::Fifo(Box::new(backend)))
+        .with_discovery_factory(move || {
+            let mut discovery =
+                crate::discovery::DacDiscovery::new(crate::device::EnabledDacTypes::none());
+            discovery.register(Box::new(ReconnectBlockingFifoDiscoverer {
+                writes: writes_of_replacement.clone(),
+                resets: Arc::default(),
+            }));
+            discovery
+        });
+
+    let (session, _info) = device.start_frame_session(config).unwrap();
+    is_looking.recv_timeout(Duration::from_secs(5)).unwrap();
+    session.control().arm().unwrap();
+    session.send_frame(Frame::new(vec![make_point(0.5, 0.0); 64]));
+    go_on.send(()).unwrap();
+    (session, writes)
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A connection that is lost before the scheduler thread has looked at it is
+/// lost like any other: the application hears of the loss and the return. The
+/// arm was for the lost connection, so nothing is written until it arms again.
+#[test]
+fn a_connection_lost_before_the_first_look_is_reported_and_comes_back_disarmed() {
+    let (events_tx, events) = mpsc::channel();
+    let lost = events_tx.clone();
+    let config = FrameSessionConfig::new(30_000).with_reconnect(
+        crate::config::ReconnectConfig::new()
+            .backoff(Duration::from_millis(5))
+            .on_disconnect(move |_| lost.send("lost").unwrap())
+            .on_reconnect(move |_| events_tx.send("back").unwrap()),
+    );
+    let (session, writes) = start_gone_at_first_look(config);
+
+    for expected in ["lost", "back"] {
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)), Ok(expected));
+    }
+    let metrics = session.metrics();
+    wait_until("the session is connected", || metrics.connected());
+    assert!(!session.control().is_armed());
+    let looked_at = metrics.last_loop_activity();
+    wait_until("the scheduler goes round", || {
+        metrics.last_loop_activity() > looked_at
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(writes.lock().unwrap().is_empty(), "it played by itself");
+
+    session.control().arm().unwrap();
+    wait_until("an arm from now on plays", || {
+        !writes.lock().unwrap().is_empty()
+    });
+}
+
+#[test]
+fn a_connection_lost_before_the_first_look_ends_a_session_without_reconnect() {
+    let (session, writes) = start_gone_at_first_look(FrameSessionConfig::new(30_000));
+
+    wait_until("the session ends", || session.is_finished());
+    assert!(!session.metrics().connected());
+    assert_eq!(session.join().unwrap(), SessionExit::Disconnected);
+    assert!(writes.lock().unwrap().is_empty());
 }
