@@ -98,6 +98,11 @@ impl<T: UsbContext> Stream<rusb::DeviceHandle<T>> {
     /// are inherent to the concrete `rusb` handle, so this constructor stays
     /// concrete; everything after it runs through the [`UsbEndpoints`] seam.
     pub fn open(device: rusb::Device<T>) -> Result<Self> {
+        Self::initialize(Self::claim(device)?)
+    }
+
+    /// Open the device and claim its interfaces, without sending it anything.
+    pub(crate) fn claim(device: rusb::Device<T>) -> Result<rusb::DeviceHandle<T>> {
         let handle = device.open()?;
 
         // Claim control interface
@@ -107,6 +112,14 @@ impl<T: UsbContext> Stream<rusb::DeviceHandle<T>> {
         handle.claim_interface(DATA_INTERFACE)?;
         handle.set_alternate_setting(DATA_INTERFACE, DATA_ALT_SETTING)?;
 
+        Ok(handle)
+    }
+}
+
+impl<H: UsbEndpoints> Stream<H> {
+    /// Prepare a claimed device and read what it reports about itself. Leaves
+    /// its output as it is.
+    pub(crate) fn initialize(handle: H) -> Result<Self> {
         // Clear any stuck runner mode from a previous session
         Self::clear_runner_mode(&handle);
 
@@ -127,9 +140,7 @@ impl<T: UsbContext> Stream<rusb::DeviceHandle<T>> {
 
         Ok(stream)
     }
-}
 
-impl<H: UsbEndpoints> Stream<H> {
     /// Clear any stuck runner mode state from a previous session.
     ///
     /// Sends the toggle sequence: enable(1), enable(0), run(1), run(0).
