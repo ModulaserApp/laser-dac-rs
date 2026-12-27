@@ -63,10 +63,20 @@ pub trait DacBackend: Send + 'static {
     /// Open/close the shutter (if supported by the device).
     ///
     /// A session that loses its device calls this with `false` on the lost
-    /// backend, and repeats it until it has a new connection or ends. It must
-    /// return promptly then, and nothing the backend runs by itself may open
-    /// the output again.
+    /// backend before it reports the loss. Nothing the backend runs by itself
+    /// may open the output after that.
     fn set_shutter(&mut self, open: bool) -> Result<()>;
+
+    /// Give up on a connection that failed, unlike an orderly
+    /// [`disconnect`](Self::disconnect).
+    ///
+    /// A backend whose device can only be told to go dark over that connection
+    /// may keep trying to until it is disconnected or dropped. By default this
+    /// closes the shutter and disconnects.
+    fn abandon(&mut self) {
+        let _ = self.set_shutter(false);
+        let _ = self.disconnect();
+    }
 }
 
 // =============================================================================
@@ -313,6 +323,14 @@ impl BackendKind {
         match &mut self.inner {
             BackendVariant::Fifo(b) => b.set_shutter(open),
             BackendVariant::FrameSwap(b) => b.set_shutter(open),
+        }
+    }
+
+    /// Give up on a failed connection.
+    pub(crate) fn abandon(&mut self) {
+        match &mut self.inner {
+            BackendVariant::Fifo(b) => b.abandon(),
+            BackendVariant::FrameSwap(b) => b.abandon(),
         }
     }
 

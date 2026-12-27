@@ -12,6 +12,7 @@ use super::super::pacing::{packet_interval, send_budget, PacerInputs};
 use super::super::packetizer::encode_sample_packet;
 use super::super::protocol::{Point, CMD_GET_FULL_INFO, DEFAULT_POINT_RATE};
 use super::super::status::LaserCubeNetworkStatus;
+use super::keep_dark::keep_dark;
 use super::state::{buffer_total_from_max, SharedTransportState, TransportState};
 use super::{
     send_repeated, would_block, AddressedDevice, DatagramSocket, PriorityCommand, TransportCommand,
@@ -88,6 +89,13 @@ impl<S: DatagramSocket> TransportWorker<S> {
         priority_rx: Receiver<PriorityCommand>,
     ) {
         while self.running {
+            if !self.state.is_usable() {
+                self.clear_pending_points();
+                self.output_enabled = false;
+                self.record_output_enabled(false);
+                keep_dark(&self.device, &priority_rx);
+                return;
+            }
             let now = Instant::now();
             self.process_priority_commands(&priority_rx);
             if !self.running {
@@ -118,6 +126,9 @@ impl<S: DatagramSocket> TransportWorker<S> {
                     generation,
                 }) => {
                     self.active_generation = generation;
+                    // Never "on" over a lost connection: it may arrive long
+                    // after the application wanted it.
+                    let enabled = enabled && self.state.is_usable();
                     if !enabled {
                         self.clear_pending_points();
                     }
@@ -218,6 +229,16 @@ impl<S: DatagramSocket> TransportWorker<S> {
                     if let Ok(status) =
                         LaserCubeNetworkStatus::parse(&self.recv_buffer[..len], self.device.ip())
                     {
+                        if self.device.is_another(&status) {
+                            // Its output is not ours to switch.
+                            log::warn!(
+                                "LaserCube network: another device answers at {}; giving up the \
+                                 connection",
+                                self.device.ip()
+                            );
+                            self.state.mark_disconnected();
+                            return;
+                        }
                         let reported_output_enabled = status.output_enabled;
                         let interlock_enabled = status.interlock_enabled;
                         {
@@ -348,7 +369,7 @@ impl<S: DatagramSocket> TransportWorker<S> {
     /// A correlated loss of both `set_output` datagrams would otherwise leave the
     /// device out of sync with the worker's intent (dark show / stuck-on beam).
     fn reconcile_output_enable(&mut self, reported_enabled: bool, interlock_enabled: bool) {
-        if reported_enabled == self.output_enabled {
+        if reported_enabled == self.output_enabled || !self.state.is_usable() {
             return;
         }
         if self.output_enabled {
@@ -860,6 +881,30 @@ mod tests {
             cmd_socket.sent_packets(),
             vec![vec![0x80, 0x01], vec![0x80, 0x01]]
         );
+    }
+
+    #[test]
+    fn a_lost_connection_never_switches_the_output_on() {
+        let (mut worker, cmd_socket, _data_socket) = fake_worker();
+        worker.output_enabled = true;
+        worker.state.expire_comms();
+        // A late answer refreshes the connection's age, but it stays lost.
+        assert!(!worker.state.is_usable());
+        cmd_socket.push_recv(full_info_bytes(false, false));
+        worker.drain_acks(Instant::now());
+
+        let (priority_tx, priority_rx) = mpsc::channel();
+        priority_tx
+            .send(PriorityCommand::SetOutput {
+                enabled: true,
+                generation: 0,
+            })
+            .unwrap();
+        worker.process_priority_commands(&priority_rx);
+
+        assert!(!worker.output_enabled);
+        let sent = cmd_socket.sent_packets();
+        assert!(!sent.contains(&vec![0x80, 0x01]), "{sent:02x?}");
     }
 
     #[test]

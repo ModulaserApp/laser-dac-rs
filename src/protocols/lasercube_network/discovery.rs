@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::{BackendKind, Result};
 use crate::device::DacType;
@@ -20,6 +20,10 @@ use super::transport::AddressedDevice;
 
 const PREFIX: &str = "lasercube-network";
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
+/// End of a scan whatever still comes in. The timeouts above only bound the
+/// silence after the last packet, so a device that keeps answering would
+/// otherwise keep the scan going.
+const MAX_SCAN_DURATION: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 struct ConnectData {
@@ -62,6 +66,7 @@ pub struct DiscoverDacs {
     passive_socket: Option<UdpSocket>,
     buffer: [u8; 1500],
     seen_ips: HashSet<IpAddr>,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +110,7 @@ pub fn discover_dacs() -> io::Result<DiscoverDacs> {
         passive_socket,
         buffer: [0; 1500],
         seen_ips: HashSet::new(),
+        deadline: Instant::now() + MAX_SCAN_DURATION,
     })
 }
 
@@ -230,7 +236,13 @@ impl DiscoverDacs {
             passive_socket: None,
             buffer: [0; 1500],
             seen_ips: HashSet::new(),
+            deadline: Instant::now() + MAX_SCAN_DURATION,
         }
+    }
+
+    #[cfg(test)]
+    fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
     }
 
     pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -273,7 +285,7 @@ impl DiscoverDacs {
     /// `ReceiveSocket::Main`.
     fn recv_passive(&mut self) -> Option<(usize, SocketAddr, ReceiveSocket)> {
         let passive_socket = self.passive_socket.as_ref()?;
-        loop {
+        while Instant::now() < self.deadline {
             match passive_socket.recv_from(&mut self.buffer) {
                 Ok((len, source_addr)) => {
                     if self.is_local_ip(source_addr.ip()) {
@@ -296,6 +308,7 @@ impl DiscoverDacs {
                 }
             }
         }
+        None
     }
 
     /// Whether `ip` is one of this host's own addresses (our broadcasts are
@@ -337,6 +350,9 @@ impl DiscoverDacs {
 
     pub fn next_device(&mut self) -> io::Result<AddressedDevice> {
         loop {
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let (len, source_addr, receive_socket) = match self.recv_any() {
                 Ok(received) => received,
                 Err(e)
@@ -417,11 +433,9 @@ fn is_alive_response(buffer: &[u8]) -> bool {
 /// all-zero). The IP is retained separately as an identifier hint on the
 /// discovered device info.
 fn stable_id_for(status: &LaserCubeNetworkStatus) -> String {
-    let serial = status.serial_number.trim();
-    if !serial.is_empty() && serial.bytes().any(|b| b != b'0') {
-        format!("{}:{}", PREFIX, serial)
-    } else {
-        format_stable_id_ip(status.ip)
+    match status.serial() {
+        Some(serial) => format!("{}:{}", PREFIX, serial),
+        None => format_stable_id_ip(status.ip),
     }
 }
 
@@ -507,6 +521,30 @@ mod tests {
     use super::super::profiles::ConnectionType;
     use super::super::protocol::CMD_GET_FULL_INFO;
     use super::*;
+
+    #[test]
+    fn repeated_answers_do_not_keep_a_scan_going() {
+        let main = UdpSocket::bind("127.0.0.1:0").unwrap();
+        main.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let target = main.local_addr().unwrap();
+        let flood = std::thread::spawn(move || {
+            let device = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                let _ = device.send_to(&full_info_packet("Repeater", 1), target);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut discovery = DiscoverDacs::for_test(main);
+        discovery.set_deadline(Instant::now() + Duration::from_millis(300));
+        assert!(discovery.next_device().is_ok());
+        let start = Instant::now();
+        let second = discovery.next_device().unwrap_err();
+        assert_eq!(second.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        flood.join().unwrap();
+    }
 
     /// Build a valid 64-byte full-info response advertising `model` and the
     /// given raw connection-type byte.

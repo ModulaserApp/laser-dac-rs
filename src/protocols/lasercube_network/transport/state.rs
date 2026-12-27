@@ -183,7 +183,7 @@ impl SharedTransportState {
         state.host_queue_len = 0;
     }
 
-    pub(super) fn mark_disconnected(&self) {
+    pub(crate) fn mark_disconnected(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.connected = false;
     }
@@ -222,8 +222,9 @@ impl SharedTransportState {
 
     pub(crate) fn is_usable(&self) -> bool {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        // Once anyone has seen the connection as lost it stays lost. A device
-        // that answers again must be connected to afresh, not carried on with.
+        // Once anyone has seen the connection as lost it stays lost, and its
+        // worker only keeps the device dark. A device that answers again must
+        // be connected to afresh.
         if communication_stale(&state, Instant::now()) {
             state.connected = false;
         }
@@ -235,6 +236,13 @@ impl SharedTransportState {
     pub(crate) fn expire_comms(&self) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.last_comms = Instant::now().checked_sub(COMMS_STALE_TIMEOUT * 2);
+    }
+
+    /// Accept no more points, like a transport that does not get rid of them.
+    #[cfg(test)]
+    pub(crate) fn refuse_points(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.host_queue_capacity = 0;
     }
 }
 

@@ -1,6 +1,7 @@
 //! Single-threaded LaserCube network transport worker.
 
 mod handle;
+mod keep_dark;
 mod state;
 mod worker;
 
@@ -98,6 +99,15 @@ impl AddressedDevice {
         self.source_addr.ip()
     }
 
+    /// Whether `status` comes from a device with another serial number. False
+    /// when either of them reports none.
+    fn is_another(&self, status: &LaserCubeNetworkStatus) -> bool {
+        match (self.status.serial(), status.serial()) {
+            (Some(ours), Some(theirs)) => ours != theirs,
+            _ => false,
+        }
+    }
+
     /// Socket address to send commands to.
     pub fn cmd_addr(&self) -> SocketAddr {
         SocketAddr::new(self.ip(), self.cmd_port)
@@ -131,13 +141,6 @@ pub(super) fn send_repeated<S: DatagramSocket>(socket: &S, cmd: &[u8]) -> io::Re
         socket.send(cmd)?;
     }
     Ok(())
-}
-
-/// Tell a device to go dark without a transport, once its transport is gone.
-pub(super) fn send_output_off(device: &AddressedDevice) -> io::Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(device.cmd_addr())?;
-    send_repeated(&socket, &command::set_output(false))
 }
 
 pub(super) fn startup_commands(
