@@ -33,7 +33,7 @@ pub(super) const DMX: u8 = 0x05;
 const UNIT_A: [u8; 16] = [0xaa; 16];
 const UNIT_B: [u8; 16] = [0xbb; 16];
 
-fn id(unit: [u8; 16], service: u8) -> String {
+pub(super) fn id(unit: [u8; 16], service: u8) -> String {
     let hex: String = unit.iter().map(|b| format!("{b:02x}")).collect();
     format!("idn:{hex}:{service}")
 }

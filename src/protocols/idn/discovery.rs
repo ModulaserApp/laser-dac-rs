@@ -98,12 +98,12 @@ fn format_legacy_id(hostname: &str) -> String {
 
 /// Whether one of this server's services could have `id`. Its services need
 /// not be known yet.
-fn may_have_id(server: &ServerInfo, id: &str) -> bool {
+pub(super) fn may_have_id(server: &ServerInfo, id: &str) -> bool {
     id == format_legacy_id(&server.hostname)
         || id.starts_with(&format!("{}:{}:", PREFIX, unit_id_hex(&server.unit_id)))
 }
 
-fn has_id(server: &ServerInfo, id: &str) -> bool {
+pub(super) fn has_id(server: &ServerInfo, id: &str) -> bool {
     servers_to_devices(vec![server.clone()])
         .iter()
         .any(|device| device.info().answers_to(id))

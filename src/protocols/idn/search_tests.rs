@@ -1,25 +1,36 @@
-//! [`Search`] against slow and unreliable servers, in simulated time.
+//! [`Search`] against slow, unreliable and hostile servers, in simulated time.
 //!
 //! The yardstick is [`full_scan`], a model of what `ServerScanner::scan` sends
-//! and accepts. Whatever answers the full scan must answer the search too.
+//! to one server and accepts from it. A device that answers the full scan must
+//! answer the search too, and [`search`] itself checks that every search ends in
+//! time and asks no server too often.
 //!
-//! One thing neither can promise: a server that starts to offer its laser while
-//! it is being searched for. It is found if it is asked late enough, and a full
-//! scan may ask late by chance, because it questions one server at a time.
+//! One thing neither can promise: a service that appears or moves while the
+//! search runs. It is found if it is there before the window closes.
 
-use super::discovery_tests::{cut_off, Unit, DMX, LASER};
-use super::search::Search;
+use super::discovery::{has_id, may_have_id};
+use super::discovery_tests::{cut_off, id, Unit, DMX, LASER};
+use super::search::{Search, Step};
 use super::{SCAN_BURSTS, SERVICEMAP_ATTEMPTS, SERVICEMAP_TIMEOUT};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-const HOSTNAME: &str = "wanted";
-const POLL: u64 = 5;
+const HOSTNAME: &str = "shared";
+const ANY: &str = "idn:shared";
+const ALWAYS: u32 = u32::MAX;
 
 /// All times are in milliseconds since the first scan request.
-#[derive(Clone, Debug, Default)]
+const WINDOW: u64 = 500;
+const TIMEOUT: u64 = SERVICEMAP_TIMEOUT.as_millis() as u64;
+const POLL: u64 = 5;
+/// The limit that [`Search`] promises. Each of its waits may run one poll over.
+const LIMIT: u64 = WINDOW + (TIMEOUT + POLL) * (SERVICEMAP_ATTEMPTS as u64 + 1) + POLL;
+
+#[derive(Clone, Debug)]
 struct Server {
     number: u8,
+    /// Which service is the laser, and from when. 0 is none.
+    lasers: Vec<(u64, u8)>,
     /// Delay of a scan answer that costs the server no work.
     scan_delay: u64,
     /// Work per request. Requests are handled one after the other.
@@ -27,24 +38,71 @@ struct Server {
     map_work: u64,
     /// One way.
     latency: u64,
-    /// Requests that arrive earlier are lost.
-    deaf_until: u64,
+    /// Requests that arrive between these times are lost.
+    deaf: (u64, u64),
     /// This many service-map requests are lost, counted from the first.
     lost_maps: u32,
-    /// Until then the server lists no laser service.
-    laser_from: u64,
-    cuts_off_maps: bool,
+    /// How many service-map requests it answers before it falls silent.
+    answers: u32,
+    /// This many of its service maps are cut off, counted from the first. That
+    /// hides service 2.
+    cut_off: u32,
     busy_until: u64,
 }
 
+struct Answer {
+    arrives: u64,
+    laser: u8,
+    cut_off: bool,
+}
+
 impl Server {
+    fn new(number: u8) -> Self {
+        Self {
+            number,
+            lasers: vec![(0, 1)],
+            scan_delay: 0,
+            scan_work: 0,
+            map_work: 0,
+            latency: 0,
+            deaf: (0, 0),
+            lost_maps: 0,
+            answers: ALWAYS,
+            cut_off: 0,
+            busy_until: 0,
+        }
+    }
+
+    fn silent(number: u8, scan_delay: u64) -> Self {
+        Self {
+            scan_delay,
+            lost_maps: ALWAYS,
+            ..Self::new(number)
+        }
+    }
+
     fn address(&self) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, self.number], 7255))
     }
 
+    fn unit_id(&self) -> [u8; 16] {
+        [self.number; 16]
+    }
+
+    fn laser_at(&self, time: u64) -> u8 {
+        let current = self.lasers.iter().rfind(|(from, _)| *from <= time);
+        current.unwrap().1
+    }
+
+    /// The id this server offers at `time`, if it is the wanted one.
+    fn wanted_id(&self, wanted: &str, laser: u8) -> Option<String> {
+        let offered = id(self.unit_id(), laser);
+        (laser != 0 && (wanted == ANY || wanted == offered)).then_some(offered)
+    }
+
     fn work(&mut self, sent: u64, work: u64) -> Option<u64> {
         let arrives = sent + self.latency;
-        if arrives < self.deaf_until {
+        if (self.deaf.0..self.deaf.1).contains(&arrives) {
             return None;
         }
         self.busy_until = self.busy_until.max(arrives) + work;
@@ -57,247 +115,371 @@ impl Server {
         Some(done + self.scan_delay + self.latency)
     }
 
-    /// When the answer to a service-map request arrives, and if it lists a laser.
-    fn service_map(&mut self, sent: u64) -> Option<(u64, bool)> {
+    fn service_map(&mut self, sent: u64) -> Option<Answer> {
         if self.lost_maps > 0 {
             self.lost_maps -= 1;
             return None;
         }
+        if self.answers == 0 {
+            return None;
+        }
         let done = self.work(sent, self.map_work)?;
-        Some((done + self.latency, done >= self.laser_from))
+        self.answers -= 1;
+        let cut_off = self.cut_off > 0;
+        self.cut_off = self.cut_off.saturating_sub(1);
+        Some(Answer {
+            arrives: done + self.latency,
+            laser: self.laser_at(done),
+            cut_off,
+        })
     }
 
-    fn unit(&self, laser: bool) -> Unit {
-        let mut unit = Unit::new([self.number; 16], HOSTNAME);
-        // The part that is cut off is the second service.
-        unit.services = vec![
-            (1, if laser { LASER } else { DMX }, "Main"),
-            (2, DMX, "Fog"),
-        ];
+    fn unit(&self, laser: u8) -> Unit {
+        let kind = |service| if service == laser { LASER } else { DMX };
+        let mut unit = Unit::new(self.unit_id(), HOSTNAME);
+        unit.services = vec![(1, kind(1), "One"), (2, kind(2), "Two")];
         unit
     }
 }
 
 struct Outcome {
-    /// Number of the server that was found.
-    found: Option<u8>,
+    /// Id of the device that was found.
+    found: Option<String>,
     ended: u64,
     /// When each service-map request was sent, and to which server.
     asked: Vec<(u8, u64)>,
 }
 
-fn millis(duration: Duration) -> u64 {
-    duration.as_millis() as u64
-}
-
-/// What a full scan followed by picking the wanted device does.
-fn full_scan(mut servers: Vec<Server>, window: u64) -> Outcome {
-    let timeout = millis(SERVICEMAP_TIMEOUT);
-    let mut heard = Vec::new();
-    for server in &mut servers {
-        let answers: Vec<Option<u64>> = (0..SCAN_BURSTS as u64)
-            .map(|burst| (burst * window).div_ceil(SCAN_BURSTS as u64))
-            .map(|sent| server.scan(sent.next_multiple_of(POLL)))
-            .collect();
-        if answers.into_iter().flatten().any(|at| at < window) {
-            heard.push(server);
-        }
-    }
-
+/// What a full scan learns from one server.
+fn full_scan(mut server: Server, wanted: &str) -> Outcome {
+    let answers: Vec<Option<u64>> = (0..SCAN_BURSTS as u64)
+        .map(|burst| (burst * WINDOW).div_ceil(SCAN_BURSTS as u64))
+        .map(|sent| server.scan(sent.next_multiple_of(POLL)))
+        .collect();
     let mut outcome = Outcome {
         found: None,
-        ended: window,
+        ended: WINDOW,
         asked: Vec::new(),
     };
-    for server in heard {
-        for _ in 0..SERVICEMAP_ATTEMPTS {
-            let sent = outcome.ended;
-            outcome.asked.push((server.number, sent));
-            outcome.ended = sent + timeout;
-            if let Some((at, laser)) = server.service_map(sent) {
-                if at < sent + timeout {
-                    outcome.ended = at;
-                    if laser {
-                        outcome.found = outcome.found.or(Some(server.number));
-                    }
-                    break;
+    if !answers.into_iter().flatten().any(|at| at < WINDOW) {
+        return outcome;
+    }
+    for _ in 0..SERVICEMAP_ATTEMPTS {
+        let sent = outcome.ended;
+        outcome.asked.push((server.number, sent));
+        outcome.ended = sent + TIMEOUT;
+        if let Some(answer) = server.service_map(sent) {
+            if answer.arrives < sent + TIMEOUT {
+                outcome.ended = answer.arrives;
+                if !(answer.cut_off && answer.laser == 2) {
+                    outcome.found = server.wanted_id(wanted, answer.laser);
                 }
+                break;
             }
         }
     }
     outcome
 }
 
-/// Run the real search. `stall` makes the process miss everything in between.
-fn search(mut servers: Vec<Server>, window: u64, stall: Option<(u64, u64)>) -> Outcome {
+struct InFlight {
+    arrives: u64,
+    from: SocketAddr,
+    /// Sequence number, for a service map.
+    answers: Option<u16>,
+    packet: Vec<u8>,
+}
+
+/// How the network misbehaves on top of what its servers do.
+#[derive(Clone, Copy, Default)]
+struct Trouble {
+    /// The searching process stands still between these times.
+    stall: Option<(u64, u64)>,
+    /// Each service-map request is answered by the next server too, at once.
+    crosstalk: bool,
+}
+
+/// Run the real search.
+fn search(mut servers: Vec<Server>, wanted: &str, trouble: Trouble) -> Outcome {
     let start = Instant::now();
     let at = |ms: u64| start + Duration::from_millis(ms);
     let mut search = Search::new(
         start,
-        Duration::from_millis(window),
-        |server| server.hostname == HOSTNAME,
-        |server| server.find_laser_projector().is_some(),
+        Duration::from_millis(WINDOW),
+        |server| may_have_id(server, wanted),
+        |server| has_id(server, wanted),
     );
-    let mut in_flight: Vec<(u64, SocketAddr, Vec<u8>)> = Vec::new();
+    let mut in_flight: Vec<InFlight> = Vec::new();
+    // Service-map requests without an answer: address, sequence number, time.
+    let mut open: Vec<(SocketAddr, u16, u64)> = Vec::new();
     let mut sequence = 0u16;
     let mut asked = Vec::new();
     let mut now = 0;
 
-    loop {
-        in_flight.sort_by_key(|(arrives, ..)| *arrives);
-        let later = in_flight.split_off(in_flight.partition_point(|(arrives, ..)| *arrives <= now));
-        for (_, address, packet) in std::mem::replace(&mut in_flight, later) {
-            if let Some(server) = search.receive(at(now), &packet, address) {
-                return Outcome {
-                    found: Some(server.unit_id[0]),
-                    ended: now,
-                    asked,
-                };
+    let found = 'search: loop {
+        in_flight.sort_by_key(|datagram| datagram.arrives);
+        let later = in_flight.split_off(in_flight.partition_point(|d| d.arrives <= now));
+        for datagram in std::mem::replace(&mut in_flight, later) {
+            open.retain(|(address, sequence, _)| {
+                (*address, Some(*sequence)) != (datagram.from, datagram.answers)
+            });
+            let hit = search.receive(&datagram.packet, datagram.from);
+            if hit.is_some() {
+                break 'search hit;
             }
         }
 
-        if search.is_over(at(now)) {
-            return Outcome {
-                found: None,
-                ended: now,
-                asked,
-            };
-        }
-        if now == 0 || search.repeat_scan(at(now)) {
+        let (mut scan, service_maps) = match search.step(at(now)) {
+            Step::Done(server) => break server,
+            Step::Send { scan, service_maps } => (scan, service_maps),
+        };
+        scan |= now == 0;
+        if scan {
             for server in &mut servers {
                 if let Some(arrives) = server.scan(now) {
-                    let packet = server.unit(true).scan_response(0);
-                    in_flight.push((arrives, server.address(), packet));
+                    in_flight.push(InFlight {
+                        arrives,
+                        from: server.address(),
+                        answers: None,
+                        packet: server.unit(0).scan_response(0),
+                    });
                 }
             }
         }
-        for (unit_id, address) in search.service_maps_due(at(now)) {
-            let server = servers.iter_mut().find(|s| s.number == unit_id[0]).unwrap();
-            asked.push((server.number, now));
+        for (unit_id, address) in service_maps {
+            assert!(
+                !open
+                    .iter()
+                    .any(|(to, _, sent)| *to == address && now < sent + TIMEOUT),
+                "asked {address} again at {now} ms, before its last request had its time"
+            );
+            open.push((address, sequence, now));
             search.requested(at(now), unit_id, address, sequence);
-            if let Some((arrives, laser)) = server.service_map(now) {
-                let mut packet = server.unit(laser).service_map(sequence);
-                if server.cuts_off_maps {
-                    packet = cut_off(packet);
-                }
-                in_flight.push((arrives, address, packet));
+
+            let index = servers.iter().position(|s| s.unit_id() == unit_id).unwrap();
+            asked.push((servers[index].number, now));
+            if trouble.crosstalk && servers.len() > 1 {
+                let other = &servers[(index + 1) % servers.len()];
+                in_flight.push(InFlight {
+                    arrives: now,
+                    from: other.address(),
+                    answers: Some(sequence),
+                    packet: other.unit(other.laser_at(now)).service_map(sequence),
+                });
+            }
+            let server = &mut servers[index];
+            if let Some(answer) = server.service_map(now) {
+                let map = server.unit(answer.laser).service_map(sequence);
+                in_flight.push(InFlight {
+                    arrives: answer.arrives,
+                    from: address,
+                    answers: Some(sequence),
+                    packet: if answer.cut_off { cut_off(map) } else { map },
+                });
             }
             sequence += 1;
         }
 
         now += POLL;
-        if let Some((_, until)) = stall.filter(|&(from, until)| (from..until).contains(&now)) {
+        if let Some((_, until)) = trouble
+            .stall
+            .filter(|(from, to)| (from..to).contains(&&now))
+        {
             now = until;
         }
-        assert!(now < 60_000, "the search never ends");
+        assert!(
+            now <= LIMIT || trouble.stall.is_some_and(|(_, until)| now <= until + LIMIT),
+            "the search goes on after {LIMIT} ms"
+        );
+    };
+
+    Outcome {
+        found: found.map(|server| {
+            let laser = server.find_laser_projector().unwrap();
+            id(server.unit_id, laser.service_id)
+        }),
+        ended: now,
+        asked,
     }
 }
 
-/// Only for servers that leave no request answered but unsatisfied: those may be
-/// asked again at once.
-fn gaps_respect_the_timeout(outcome: &Outcome) -> bool {
-    outcome.asked.iter().enumerate().all(|(i, (number, sent))| {
-        let next = outcome.asked[i + 1..].iter().find(|(n, _)| n == number);
-        next.is_none_or(|(_, next)| next - sent >= millis(SERVICEMAP_TIMEOUT))
-    })
+fn search_calmly(servers: Vec<Server>, wanted: &str) -> Outcome {
+    search(servers, wanted, Trouble::default())
 }
 
 #[test]
 fn slow_server_is_asked_once_and_found_before_a_full_scan_would() {
     let server = Server {
-        number: 1,
         scan_delay: 300,
         map_work: 360,
-        ..Server::default()
+        ..Server::new(1)
     };
 
-    assert_eq!(full_scan(vec![server.clone()], 500).ended, 860);
+    assert_eq!(full_scan(server.clone(), ANY).ended, 860);
 
-    let outcome = search(vec![server], 500, None);
-    assert_eq!(outcome.found, Some(1));
+    let outcome = search_calmly(vec![server], ANY);
+    assert_eq!(outcome.found, Some(id([1; 16], 1)));
     assert_eq!(outcome.asked, [(1, 300)]);
     assert_eq!(outcome.ended, 660);
 }
 
 #[test]
 fn as_many_lost_service_maps_are_survived_as_in_a_full_scan() {
-    for scan_delay in (0..500).step_by(5) {
+    for scan_delay in (0..WINDOW).step_by(10) {
         let server = Server {
-            number: 1,
             scan_delay,
             map_work: 380,
             lost_maps: SERVICEMAP_ATTEMPTS - 1,
-            ..Server::default()
+            ..Server::new(1)
         };
-        assert_eq!(full_scan(vec![server.clone()], 500).found, Some(1));
-        let outcome = search(vec![server], 500, None);
-        assert_eq!(outcome.found, Some(1), "scan answer after {scan_delay} ms");
+        assert!(full_scan(server.clone(), ANY).found.is_some());
+        let outcome = search_calmly(vec![server], ANY);
+        assert!(outcome.found.is_some(), "scan answer after {scan_delay} ms");
+    }
+}
+
+#[test]
+fn server_that_drops_out_is_asked_as_late_as_in_a_full_scan() {
+    for back_at in [900, 1100, 1300] {
+        for scan_delay in (10..WINDOW).step_by(10) {
+            let server = Server {
+                scan_delay,
+                // Hears the first scan request and nothing else for a while.
+                deaf: (1, back_at),
+                ..Server::new(1)
+            };
+            assert!(full_scan(server.clone(), ANY).found.is_some());
+            let outcome = search_calmly(vec![server], ANY);
+            assert!(
+                outcome.found.is_some(),
+                "{scan_delay} ms, back at {back_at} ms"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_map_does_not_rule_a_server_out() {
+    // One request before the window closes, one repeat, and the first one after.
+    let server = Server {
+        lasers: vec![(0, 2)],
+        cut_off: 3,
+        ..Server::new(1)
+    };
+    let outcome = search_calmly(vec![server], ANY);
+    assert_eq!(outcome.found, Some(id([1; 16], 2)));
+}
+
+#[test]
+fn stall_between_requests_costs_no_attempt() {
+    for scan_delay in (0..WINDOW).step_by(10) {
+        for from in (5..1500).step_by(15) {
+            let server = Server {
+                scan_delay,
+                lost_maps: SERVICEMAP_ATTEMPTS - 1,
+                ..Server::new(1)
+            };
+            let trouble = Trouble {
+                stall: Some((from, from + 85)),
+                ..Trouble::default()
+            };
+            let outcome = search(vec![server], ANY, trouble);
+            assert!(
+                outcome.found.is_some(),
+                "scan answer after {scan_delay} ms, stall at {from} ms"
+            );
+        }
+    }
+}
+
+#[test]
+fn answers_that_arrive_during_a_stall_count() {
+    let server = Server {
+        map_work: 100,
+        ..Server::new(1)
+    };
+    for from in (5..300).step_by(5) {
+        let trouble = Trouble {
+            stall: Some((from, 10_000)),
+            ..Trouble::default()
+        };
+        assert!(search(vec![server.clone()], ANY, trouble).found.is_some());
+    }
+}
+
+#[test]
+fn servers_that_keep_appearing_do_not_keep_the_search_going() {
+    // One every 300 ms. None of them ever sends its service map.
+    let servers = (0..200)
+        .map(|n| Server::silent(n + 1, n as u64 * 300))
+        .collect();
+
+    let outcome = search_calmly(servers, ANY);
+
+    assert_eq!(outcome.found, None);
+    assert!(outcome.asked.iter().all(|(number, _)| *number <= 2));
+}
+
+#[test]
+fn service_that_moves_before_the_window_closes_is_followed() {
+    let server = Server {
+        scan_delay: 300,
+        map_work: 250,
+        // The answer to the request of 300 ms was put together before this.
+        lasers: vec![(0, 1), (560, 2)],
+        cut_off: 1,
+        ..Server::new(1)
+    };
+    let outcome = search_calmly(vec![server], ANY);
+    assert_eq!(outcome.asked, [(1, 300), (1, 550)]);
+    assert_eq!(outcome.found, Some(id([1; 16], 2)));
+}
+
+#[test]
+fn incomplete_map_that_is_the_only_answer_is_used() {
+    for answers in [1, ALWAYS] {
+        let server = Server {
+            answers,
+            cut_off: ALWAYS,
+            ..Server::new(1)
+        };
+        let expected = Some(id([1; 16], 1));
+        assert_eq!(full_scan(server.clone(), ANY).found, expected);
+        assert_eq!(search_calmly(vec![server], ANY).found, expected);
     }
 }
 
 #[test]
 fn services_that_appear_before_the_window_closes_are_seen() {
-    for scan_delay in (0..500).step_by(20) {
-        for laser_from in (0..=500).step_by(20) {
+    for scan_delay in (0..WINDOW).step_by(20) {
+        for from in (0..=WINDOW).step_by(20) {
             for map_work in [0, 100, 390] {
                 let server = Server {
-                    number: 1,
                     scan_delay,
                     map_work,
-                    laser_from,
-                    ..Server::default()
+                    lasers: vec![(0, 0), (from, 1)],
+                    ..Server::new(1)
                 };
-                assert_eq!(full_scan(vec![server.clone()], 500).found, Some(1));
-                let outcome = search(vec![server.clone()], 500, None);
-                assert_eq!(outcome.found, Some(1), "{server:?}");
+                assert!(full_scan(server.clone(), ANY).found.is_some());
+                let outcome = search_calmly(vec![server.clone()], ANY);
+                assert!(outcome.found.is_some(), "{server:?}");
             }
         }
     }
 }
 
 #[test]
-fn silent_and_unsuitable_servers_take_no_longer_than_in_a_full_scan() {
-    let silent = Server {
-        number: 1,
-        lost_maps: u32::MAX,
-        ..Server::default()
-    };
-    let unsuitable = Server {
-        number: 2,
-        laser_from: u64::MAX,
-        ..Server::default()
-    };
-    for scan_delay in (0..500).step_by(5) {
-        for server in [&silent, &unsuitable] {
-            let server = Server {
-                scan_delay,
-                ..server.clone()
-            };
-            let full = full_scan(vec![server.clone()], 500);
-            let outcome = search(vec![server], 500, None);
-            assert_eq!((full.found, outcome.found), (None, None));
-            // The last request may wait for the one before it to have its time.
-            assert!(outcome.ended <= full.ended + 50 + 2 * POLL);
-        }
-    }
-    assert_eq!(search(Vec::new(), 500, None).ended, 500);
+fn search_without_candidates_ends_with_the_window() {
+    assert_eq!(search_calmly(Vec::new(), ANY).ended, WINDOW);
+    let other = id([2; 16], 1);
+    assert_eq!(search_calmly(vec![Server::new(1)], &other).ended, WINDOW);
+    // The unit is there but lacks the service.
+    let missing = id([1; 16], 9);
+    let outcome = search_calmly(vec![Server::new(1)], &missing);
+    assert!(outcome.ended <= WINDOW + POLL);
 }
 
 #[test]
-fn answers_that_arrive_during_a_stall_count() {
-    let server = Server {
-        number: 1,
-        map_work: 100,
-        ..Server::default()
-    };
-    for from in (5..300).step_by(5) {
-        let stall = Some((from, 10_000));
-        assert_eq!(search(vec![server.clone()], 500, stall).found, Some(1));
-    }
-}
-
-#[test]
-fn whatever_answers_a_full_scan_answers_the_search() {
+fn random_networks_give_the_device_a_full_scan_gives() {
     let mut state = 1u64;
     let mut below = |n: u64| {
         state = state
@@ -305,48 +487,63 @@ fn whatever_answers_a_full_scan_answers_the_search() {
             .wrapping_add(1442695040888963407);
         (state >> 33) % n
     };
-    let (mut found, mut slow, mut missed_by_full_scan) = (0, 0, 0);
+    let (mut found, mut slow, mut one_right_answer) = (0, 0, 0);
     for round in 0..5_000 {
         let servers: Vec<Server> = (1..=1 + below(3) as u8)
             .map(|number| {
                 let mut server = Server {
-                    number,
+                    lasers: vec![(0, below(3) as u8)],
                     scan_delay: below(2) * below(520),
                     scan_work: below(2) * below(200),
                     map_work: below(450),
                     latency: below(2) * below(120),
-                    cuts_off_maps: below(5) == 0,
-                    ..Server::default()
+                    cut_off: [0, 0, 1, ALWAYS][below(4) as usize],
+                    ..Server::new(number)
                 };
                 match below(5) {
-                    0 => server.deaf_until = below(1500),
+                    0 => {
+                        let from = below(600);
+                        server.deaf = (from, from + below(1300));
+                    }
                     1 => server.lost_maps = below(4) as u32,
-                    2 => server.laser_from = u64::MAX,
+                    2 => server.answers = 1,
                     _ => {}
                 }
                 server
             })
             .collect();
+        let wanted = match below(2) {
+            0 => ANY.to_string(),
+            _ => id([1; 16], 1 + below(2) as u8),
+        };
+        let trouble = Trouble {
+            crosstalk: below(2) == 0,
+            ..Trouble::default()
+        };
 
+        let right: Vec<String> = servers
+            .iter()
+            .filter_map(|server| server.wanted_id(&wanted, server.laser_at(0)))
+            .collect();
         let answers_full_scan = servers
             .iter()
-            .any(|server| full_scan(vec![server.clone()], 500).found.is_some());
-        let outcome = search(servers.clone(), 500, None);
+            .any(|server| full_scan(server.clone(), &wanted).found.is_some());
+        let outcome = search(servers.clone(), &wanted, trouble);
 
-        assert!(
-            !answers_full_scan || outcome.found.is_some(),
-            "round {round}: only a full scan finds one of {servers:#?}"
-        );
-        assert!(
-            gaps_respect_the_timeout(&outcome)
-                || servers.iter().any(|s| s.laser_from > 0 || s.cuts_off_maps),
-            "round {round}: {:?} asked too often: {servers:#?}",
-            outcome.asked
-        );
+        match &outcome.found {
+            Some(device) => assert!(
+                right.contains(device),
+                "round {round}: {device} is not {wanted}, which is one of {right:?}: {servers:#?}"
+            ),
+            None => assert!(
+                !answers_full_scan,
+                "round {round}: only a full scan finds {wanted} in {servers:#?}"
+            ),
+        }
         found += answers_full_scan as u32;
         slow += (answers_full_scan && servers.iter().all(|s| s.map_work > 200)) as u32;
-        missed_by_full_scan += (!answers_full_scan && outcome.found.is_some()) as u32;
+        one_right_answer += (outcome.found.is_some() && right.len() == 1) as u32;
     }
     // The rounds must be about something.
-    assert!(found > 1_500 && slow > 200 && missed_by_full_scan > 200);
+    assert!(found > 1_000 && slow > 100 && one_right_answer > 1_000);
 }

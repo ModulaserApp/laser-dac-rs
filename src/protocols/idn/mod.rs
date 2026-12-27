@@ -46,7 +46,7 @@ use protocol::{
     WriteBytes, IDNCMD_SCAN_REQUEST, IDNCMD_SCAN_RESPONSE, IDNCMD_SERVICEMAP_REQUEST,
     IDNCMD_SERVICEMAP_RESPONSE, IDNMSK_PKTFLAGS_GROUP, IDN_PORT,
 };
-use search::Search;
+use search::{Search, Step};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::io;
@@ -268,7 +268,7 @@ impl ServerScanner {
             for _ in 0..MAX_READS {
                 let received_any = self.poll_sockets(|data, src_addr| {
                     if hit.is_none() {
-                        hit = search.receive(Instant::now(), data, src_addr);
+                        hit = search.receive(data, src_addr);
                     }
                 });
                 if hit.is_some() {
@@ -280,16 +280,18 @@ impl ServerScanner {
             }
 
             let now = Instant::now();
-            if search.is_over(now) {
-                break None;
-            }
-            if search.repeat_scan(now) {
-                let _ = self.send_scan(address);
-            }
-            for (unit_id, addr) in search.service_maps_due(now) {
-                // One that could not be sent counts as unanswered.
-                let (sequence, _) = self.request_service_map(addr);
-                search.requested(now, unit_id, addr, sequence);
+            match search.step(now) {
+                Step::Done(server) => break server,
+                Step::Send { scan, service_maps } => {
+                    if scan {
+                        let _ = self.send_scan(address);
+                    }
+                    for (unit_id, addr) in service_maps {
+                        // One that could not be sent counts as unanswered.
+                        let (sequence, _) = self.request_service_map(addr);
+                        search.requested(now, unit_id, addr, sequence);
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         };

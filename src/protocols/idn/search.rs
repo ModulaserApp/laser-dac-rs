@@ -20,6 +20,24 @@ struct ServiceMapRequest {
     sent: Instant,
 }
 
+struct Asked {
+    last: Instant,
+    /// Requests sent after the window closed.
+    after_close: u32,
+}
+
+/// What to do next.
+pub(super) enum Step {
+    Send {
+        /// Repeat the scan request, in case the last one was lost.
+        scan: bool,
+        /// Servers to ask for their service map. Report each request with
+        /// [`Search::requested`].
+        service_maps: Vec<(UnitId, SocketAddr)>,
+    },
+    Done(Option<ServerInfo>),
+}
+
 /// A search for one server, meant to find whatever a full scan would.
 ///
 /// A full scan asks for service maps only when its window closes. It then sends
@@ -32,10 +50,15 @@ struct ServiceMapRequest {
 ///   only delay its answer.
 /// - A request stays valid until a later one to that server is answered. So the
 ///   first answer of a slow server counts, however many requests followed.
-/// - A server that has not answered by then is asked again no sooner than a full
-///   scan would ask for the last time.
-/// - An answer without a match is final only if it was asked for after the window
-///   closed, as in a full scan. The server may still have been starting up.
+/// - After the window has closed, a server still gets as many requests as in a
+///   full scan. A complete answer to one of those is final. An earlier answer
+///   without a match is not: the server may still have been starting up.
+/// - Servers that announce themselves after the window has closed are ignored, as
+///   in a full scan.
+///
+/// So the search ends at most `SERVICEMAP_TIMEOUT * (SERVICEMAP_ATTEMPTS + 1)`,
+/// 1.6 s, after its window closes, whatever the network sends: the time for a
+/// request that was open at that moment and for the ones after it.
 pub(super) struct Search<C, F> {
     /// Judges a server by its scan response, before its services are known.
     candidate: C,
@@ -46,13 +69,14 @@ pub(super) struct Search<C, F> {
     bursts: u32,
     /// When the window for scan responses closes.
     close: Instant,
-    /// When a full scan sends its last service-map request.
-    last_call: Instant,
+    /// Set by the first step after `close`, so that scan responses that arrived
+    /// during a stall and are read before that step still count.
+    closed: bool,
     servers: HashMap<UnitId, ServerInfo>,
     addr_to_unit: HashMap<SocketAddr, UnitId>,
     /// In the order they were sent.
     unanswered: Vec<ServiceMapRequest>,
-    last_request: HashMap<UnitId, Instant>,
+    asked: HashMap<UnitId, Asked>,
     ruled_out: Vec<UnitId>,
 }
 
@@ -63,48 +87,33 @@ where
 {
     /// Start a search whose first scan request goes out at `now`.
     pub(super) fn new(now: Instant, window: Duration, candidate: C, found: F) -> Self {
-        let close = now + window;
         Self {
             candidate,
             found,
             start: now,
             burst_interval: window / SCAN_BURSTS,
             bursts: 1,
-            close,
-            last_call: close + SERVICEMAP_TIMEOUT * (SERVICEMAP_ATTEMPTS - 1),
+            close: now + window,
+            closed: false,
             servers: HashMap::new(),
             addr_to_unit: HashMap::new(),
             unanswered: Vec::new(),
-            last_request: HashMap::new(),
+            asked: HashMap::new(),
             ruled_out: Vec::new(),
         }
     }
 
-    /// Whether to repeat the scan request now, in case the last one was lost.
-    pub(super) fn repeat_scan(&mut self, now: Instant) -> bool {
-        let due = self.bursts < SCAN_BURSTS
-            && now >= self.start + self.burst_interval * self.bursts
-            && now < self.close;
-        if due {
-            self.bursts += 1;
-        }
-        due
-    }
-
     /// Take in a datagram. Returns the server if this completes the search.
-    pub(super) fn receive(
-        &mut self,
-        now: Instant,
-        data: &[u8],
-        src_addr: SocketAddr,
-    ) -> Option<ServerInfo> {
+    pub(super) fn receive(&mut self, data: &[u8], src_addr: SocketAddr) -> Option<ServerInfo> {
         if let Some((response, src_addr)) = ServerScanner::process_scan_response(data, &src_addr) {
-            ServerScanner::record_server(
-                &mut self.servers,
-                &mut self.addr_to_unit,
-                response,
-                src_addr,
-            );
+            if !self.closed {
+                ServerScanner::record_server(
+                    &mut self.servers,
+                    &mut self.addr_to_unit,
+                    response,
+                    src_addr,
+                );
+            }
             return None;
         }
 
@@ -113,24 +122,40 @@ where
         let server = self.servers.get_mut(&request.unit_id)?;
         server.relays = map.relays;
         server.services = map.services;
-        // A full scan makes do with an incomplete map. Hope for a better one
-        // while there is time.
-        if (map.complete || now >= self.close) && (self.found)(server) {
+        // A full scan makes do with an incomplete map, but it asks after the
+        // window has closed. Ask again then, instead of trusting an earlier one.
+        let is_final = request.sent >= self.close;
+        if (map.complete || is_final) && (self.found)(server) {
             return Some(server.clone());
         }
-        if request.sent >= self.close {
+        if is_final && map.complete {
             self.ruled_out.push(request.unit_id);
         }
         None
     }
 
-    /// Servers to ask for their service map now. Report each with
-    /// [`requested`](Self::requested).
-    pub(super) fn service_maps_due(&self, now: Instant) -> Vec<(UnitId, SocketAddr)> {
-        self.candidates()
+    /// Decide what to do at `now`. Call this after taking in every datagram that
+    /// has arrived.
+    pub(super) fn step(&mut self, now: Instant) -> Step {
+        self.closed = now >= self.close;
+        if self.closed && self.candidates().all(|s| self.is_through(&s.unit_id, now)) {
+            // A server that sent an incomplete map and has been silent since.
+            let last_resort = self.candidates().find(|s| (self.found)(s)).cloned();
+            return Step::Done(last_resort);
+        }
+
+        let scan = !self.closed
+            && self.bursts < SCAN_BURSTS
+            && now >= self.start + self.burst_interval * self.bursts;
+        if scan {
+            self.bursts += 1;
+        }
+        let service_maps = self
+            .candidates()
             .filter(|server| self.is_due(&server.unit_id, now))
             .filter_map(|server| Some((server.unit_id, *server.addresses.first()?)))
-            .collect()
+            .collect();
+        Step::Send { scan, service_maps }
     }
 
     pub(super) fn requested(
@@ -140,7 +165,12 @@ where
         address: SocketAddr,
         sequence: u16,
     ) {
-        self.last_request.insert(unit_id, now);
+        let asked = self.asked.entry(unit_id).or_insert(Asked {
+            last: now,
+            after_close: 0,
+        });
+        asked.last = now;
+        asked.after_close += u32::from(now >= self.close);
         self.unanswered.push(ServiceMapRequest {
             unit_id,
             address,
@@ -149,38 +179,27 @@ where
         });
     }
 
-    /// Whether there is nothing left to wait for.
-    pub(super) fn is_over(&self, now: Instant) -> bool {
-        now >= self.close
-            && self.candidates().all(|server| {
-                self.ruled_out.contains(&server.unit_id)
-                    || self.last_request.get(&server.unit_id).is_some_and(|&sent| {
-                        sent >= self.last_call && now >= sent + SERVICEMAP_TIMEOUT
-                    })
-            })
-    }
-
     fn candidates(&self) -> impl Iterator<Item = &ServerInfo> {
         self.servers.values().filter(move |s| (self.candidate)(s))
     }
 
     fn is_due(&self, unit_id: &UnitId, now: Instant) -> bool {
-        let Some(&sent) = self.last_request.get(unit_id) else {
+        let Some(asked) = self.asked.get(unit_id) else {
             return true;
         };
-        if self.ruled_out.contains(unit_id) || sent >= self.last_call {
+        if self.ruled_out.contains(unit_id) || asked.after_close == SERVICEMAP_ATTEMPTS {
             return false;
         }
-        let had_its_time = now >= sent + SERVICEMAP_TIMEOUT;
-        if self.unanswered.iter().any(|r| r.unit_id == *unit_id) {
-            // Leave room for the last request to go out on time. A little less
-            // than the full timeout, so that being a few milliseconds late does
-            // not cost an attempt.
-            let room = SERVICEMAP_TIMEOUT * 7 / 8;
-            had_its_time && (now >= self.last_call || now + room <= self.last_call)
-        } else {
-            had_its_time || now >= self.close
-        }
+        let answered = !self.unanswered.iter().any(|r| r.unit_id == *unit_id);
+        now >= asked.last + SERVICEMAP_TIMEOUT || (answered && self.closed)
+    }
+
+    /// Whether there is nothing more to expect from a server.
+    fn is_through(&self, unit_id: &UnitId, now: Instant) -> bool {
+        self.ruled_out.contains(unit_id)
+            || self.asked.get(unit_id).is_some_and(|asked| {
+                asked.after_close == SERVICEMAP_ATTEMPTS && now >= asked.last + SERVICEMAP_TIMEOUT
+            })
     }
 
     /// Match a service map to the request it answers. Forgets that request and
