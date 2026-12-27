@@ -234,6 +234,15 @@ pub fn list_devices_filtered(enabled_types: &EnabledDacTypes) -> BackendResult<V
 /// - `lasercube-usb:<serial>` (fallback when no serial is readable:
 ///   `lasercube-usb:<bus>:<address>`)
 /// - `avb:<slugified device name>:<index>` (e.g. `avb:motu-avb-main:0`)
+///
+/// # Timing
+///
+/// For IDN and Ether Dream this returns as soon as the device has answered.
+/// Other protocols, and a device that does not answer, take a full scan of that
+/// protocol. The device is not connected yet: that happens when a session
+/// starts, always disarmed, and starting fails if the device cannot be reached
+/// yet. Automatic reconnection does not use this shortcut, see
+/// [`ReconnectConfig`].
 pub fn open_device(id: &str) -> BackendResult<Dac> {
     let mut discovery = DacDiscovery::new(EnabledDacTypes::all());
     discovery.open_by_id(id)

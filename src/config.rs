@@ -322,11 +322,23 @@ pub enum IdlePolicy {
     Stop,
 }
 
+type DisconnectCb = Box<dyn FnMut(&crate::Error) + Send + 'static>;
+type ReconnectCb = Box<dyn FnMut(&DacInfo) + Send + 'static>;
+
 /// Configuration for automatic reconnection behavior.
 ///
 /// Used with [`StreamConfig::with_reconnect`] or
 /// [`FrameSessionConfig::with_reconnect`](crate::FrameSessionConfig::with_reconnect)
 /// to enable transparent reconnection when the device disconnects.
+///
+/// # Timing and arming
+///
+/// The armed state survives a reconnect: a session that was armed when the
+/// device dropped out resumes output by itself. Every attempt runs a full scan
+/// of the device's protocol first, so output never resumes sooner than that scan
+/// takes (0.5 s for IDN, 1.5 s for Ether Dream), however fast the device is
+/// back. [`open_device`](crate::open_device) is quicker because it stops at the
+/// wanted device, but a session started from it is disarmed until you arm it.
 ///
 /// # Example
 ///
@@ -340,9 +352,6 @@ pub enum IdlePolicy {
 ///     .on_disconnect(|err| eprintln!("Lost connection: {}", err))
 ///     .on_reconnect(|info| println!("Reconnected to {}", info.name));
 /// ```
-type DisconnectCb = Box<dyn FnMut(&crate::Error) + Send + 'static>;
-type ReconnectCb = Box<dyn FnMut(&DacInfo) + Send + 'static>;
-
 pub struct ReconnectConfig {
     pub(crate) max_retries: Option<u32>,
     pub(crate) backoff: std::time::Duration,
