@@ -251,9 +251,10 @@ where
             }
         }
 
-        // Some devices (notably LaserCube USB) enable output as a side effect
-        // of connecting. Closure is part of establishing a usable connection,
-        // and a failed close is retried like any other transport failure.
+        // A device may still have its output on from before, or a custom
+        // backend may enable it while connecting. Closure is part of
+        // establishing a usable connection, and a failed close is retried like
+        // any other transport failure.
         if let Err(err) = backend.set_shutter(false) {
             log::warn!(
                 "'{}' initial shutter close failed: {}",

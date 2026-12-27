@@ -61,6 +61,11 @@ pub trait DacBackend: Send + 'static {
     fn stop(&mut self) -> Result<()>;
 
     /// Open/close the shutter (if supported by the device).
+    ///
+    /// A session that loses its device calls this with `false` on the lost
+    /// backend, and repeats it until it has a new connection or ends. It must
+    /// return promptly then, and nothing the backend runs by itself may open
+    /// the output again.
     fn set_shutter(&mut self, open: bool) -> Result<()>;
 }
 

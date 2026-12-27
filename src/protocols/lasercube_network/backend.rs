@@ -10,11 +10,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use super::diagnostics::LaserCubeNetworkDiagnostics;
 use super::profiles::ConnectionProfile;
 use super::protocol::{Point, CMD_PORT, DATA_PORT, DEFAULT_BUFFER_CAPACITY};
-use super::transport::{AddressedDevice, SharedTransportState, TransportHandle};
+use super::transport::{send_output_off, AddressedDevice, SharedTransportState, TransportHandle};
 
 pub struct LaserCubeNetworkBackend {
     addressed: AddressedDevice,
     transport: Option<TransportHandle>,
+    /// The last connection was lost rather than closed, so the device may have
+    /// missed the final "off".
+    lost: bool,
     caps: DacCapabilities,
     fallback_estimator: SharedTransportState,
 }
@@ -26,6 +29,7 @@ impl LaserCubeNetworkBackend {
             fallback_estimator: SharedTransportState::disconnected(addressed.profile),
             addressed,
             transport: None,
+            lost: false,
             caps,
         }
     }
@@ -57,6 +61,7 @@ impl DacBackend for LaserCubeNetworkBackend {
         }
         let transport = TransportHandle::connect(self.addressed.clone()).map_err(Error::backend)?;
         self.transport = Some(transport);
+        self.lost = false;
         Ok(())
     }
 
@@ -64,6 +69,7 @@ impl DacBackend for LaserCubeNetworkBackend {
         if let Some(mut transport) = self.transport.take() {
             transport.shutdown();
         }
+        self.lost = false;
         Ok(())
     }
 
@@ -79,6 +85,21 @@ impl DacBackend for LaserCubeNetworkBackend {
     }
 
     fn set_shutter(&mut self, open: bool) -> Result<()> {
+        if !open {
+            // The worker of a lost connection must not outlive the loss: it
+            // still wants the output it was last told, and would switch it on
+            // again for a device that comes back dark.
+            if let Some(mut stale) = self.transport.take_if(|t| !t.is_usable()) {
+                stale.shutdown();
+                self.lost = true;
+            }
+            if self.lost {
+                // Fails while the network itself is down, which is no news.
+                if let Err(e) = send_output_off(&self.addressed) {
+                    log::debug!("could not send output off to a lost LaserCube: {e}");
+                }
+            }
+        }
         if let Some(transport) = &self.transport {
             transport.set_output(open).map_err(Error::backend)?;
         }
@@ -482,3 +503,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod loss_tests;

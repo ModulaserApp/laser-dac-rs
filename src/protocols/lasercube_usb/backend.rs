@@ -10,7 +10,7 @@ use crate::protocols::lasercube_usb::dac::Stream;
 use crate::protocols::lasercube_usb::error::Error as UsbError;
 use crate::protocols::lasercube_usb::protocol::Sample as LaserCubeUsbSample;
 use crate::protocols::lasercube_usb::{rusb, DacController};
-use crate::protocols::usb_transfer::is_fatal_rusb;
+use crate::protocols::usb_transfer::{is_fatal_rusb, UsbEndpoints};
 use std::time::{Duration, Instant};
 
 /// LaserCube USB DAC backend (LaserDock).
@@ -130,6 +130,15 @@ fn map_open_error(err: UsbError) -> Error {
     }
 }
 
+/// Take over what the device reported. Output is left alone: its ring may
+/// still hold samples from before, and only `set_shutter` may light them.
+fn adopt_opened_stream<H: UsbEndpoints>(stream: &Stream<H>, caps: &mut DacCapabilities) {
+    let info = stream.info();
+    if info.max_dac_rate > 0 {
+        caps.pps_max = info.max_dac_rate;
+    }
+}
+
 impl DacBackend for LaserCubeUsbBackend {
     fn dac_type(&self) -> DacType {
         DacType::LaserCubeUsb
@@ -149,15 +158,8 @@ impl DacBackend for LaserCubeUsbBackend {
             .take()
             .ok_or_else(|| Error::disconnected("No device available"))?;
 
-        let mut stream = Stream::open(device).map_err(map_open_error)?;
-
-        stream.enable_output().map_err(map_open_error)?;
-
-        let info = stream.info();
-        if info.max_dac_rate > 0 {
-            self.caps.pps_max = info.max_dac_rate;
-        }
-
+        let stream = Stream::open(device).map_err(map_open_error)?;
+        adopt_opened_stream(&stream, &mut self.caps);
         self.stream = Some(stream);
         Ok(())
     }
@@ -260,12 +262,65 @@ impl FifoBackend for LaserCubeUsbBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_stream_error, map_open_error, map_write_error, StreamErrorClass};
+    use super::{
+        adopt_opened_stream, classify_stream_error, map_open_error, map_write_error,
+        StreamErrorClass, UsbEndpoints,
+    };
     use crate::error::Error;
     use crate::error::StallKind;
+    use crate::protocols::lasercube_usb::dac::{DeviceInfo, DeviceStatus, Stream};
     use crate::protocols::lasercube_usb::error::Error as UsbError;
+    use crate::protocols::lasercube_usb::protocol::CMD_SET_OUTPUT;
     use crate::protocols::lasercube_usb::rusb;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// Accepts everything and records what is written.
+    #[derive(Clone, Default)]
+    struct RecordingUsb(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl UsbEndpoints for RecordingUsb {
+        fn write_bulk(&self, _: u8, buf: &[u8], _: Duration) -> rusb::Result<usize> {
+            self.0.lock().unwrap().push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn read_bulk(&self, _: u8, buf: &mut [u8], _: Duration) -> rusb::Result<usize> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+        fn write_interrupt(&self, _: u8, buf: &[u8], _: Duration) -> rusb::Result<usize> {
+            Ok(buf.len())
+        }
+        fn read_interrupt(&self, _: u8, _: &mut [u8], _: Duration) -> rusb::Result<usize> {
+            Ok(0)
+        }
+        fn clear_halt(&self, _: u8) -> rusb::Result<()> {
+            Ok(())
+        }
+        fn release_interface(&self, _: u8) -> rusb::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn connecting_takes_the_rate_limit_and_leaves_the_output_alone() {
+        let usb = RecordingUsb::default();
+        let info = DeviceInfo {
+            max_dac_rate: 40_000,
+            ..DeviceInfo::default()
+        };
+        let stream = Stream::from_parts(usb.clone(), info, DeviceStatus::Initialized, false, false);
+        let mut caps = crate::protocols::lasercube_usb::default_capabilities();
+
+        adopt_opened_stream(&stream, &mut caps);
+
+        assert_eq!(caps.pps_max, 40_000);
+        let written = usb.0.lock().unwrap().clone();
+        assert!(
+            !written.iter().any(|w| w.as_slice() == [CMD_SET_OUTPUT, 1]),
+            "connecting switched the output on"
+        );
+    }
 
     #[test]
     fn classify_stream_error_covers_every_variant() {

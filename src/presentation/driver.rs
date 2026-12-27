@@ -343,14 +343,24 @@ impl Default for LoopState {
     }
 }
 
+/// How often a lost device is told again to go dark while reconnecting.
+const LOST_CLOSE_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Replace a lost backend. `cause` is the error that ended the connection; it
 /// is passed to the user's `on_disconnect` callback.
+///
+/// The lost backend stays closed from here on, whatever the application still
+/// wants: a disarm cannot reach it any more. Closing is repeated because the
+/// device may be back before it can be found, with its output still on.
 fn reconnect(
     inputs: &mut DriverInputs,
     adapter: &mut dyn OutputModelAdapter,
     state: &mut LoopState,
     cause: Error,
 ) -> std::result::Result<(), SessionExit> {
+    let _ = inputs.backend.set_shutter(false);
+    let mut last_close = Instant::now();
+
     let expected_frame_swap = inputs.source.is_frame();
     let DriverInputs {
         backend,
@@ -365,7 +375,7 @@ fn reconnect(
         return Err(SessionExit::Disconnected);
     };
     metrics.set_connected(false);
-    let (info, mut new_backend) = reconnect_backend_with_retry(
+    let replacement = reconnect_backend_with_retry(
         policy,
         &cause,
         state.last_reconnect_at,
@@ -380,8 +390,21 @@ fn reconnect(
             }
             validator(info, new_backend, control.pps())
         },
-        || metrics.mark_loop_activity(),
-    )?;
+        || {
+            metrics.mark_loop_activity();
+            if last_close.elapsed() >= LOST_CLOSE_INTERVAL {
+                let _ = backend.set_shutter(false);
+                last_close = Instant::now();
+            }
+        },
+    );
+    let (info, mut new_backend) = match replacement {
+        Ok(replacement) => replacement,
+        Err(exit) => {
+            let _ = backend.set_shutter(false);
+            return Err(exit);
+        }
+    };
 
     if control
         .update_pps_bounds(new_backend.caps().pps_min, new_backend.caps().pps_max)
@@ -880,6 +903,45 @@ mod lifecycle_tests {
             *new_backend_events.lock().unwrap(),
             vec!["close", "close", "disconnect"]
         );
+    }
+
+    #[test]
+    fn lost_backend_is_closed_before_the_first_attempt_and_when_giving_up() {
+        let (backend, source, control, events) = harness(vec![]);
+        let attempts = events.clone();
+        let target = ReconnectTarget {
+            device_id: "gone:1".into(),
+            discovery_factory: Some(Box::new(move || {
+                attempts.lock().unwrap().push("attempt");
+                DacDiscovery::new(EnabledDacTypes::none())
+            })),
+        };
+        let policy = ReconnectPolicy::new(ReconnectConfig::new().max_retries(1), target);
+        let (_control_tx, control_rx) = mpsc::channel();
+        let mut inputs = DriverInputs {
+            backend,
+            source,
+            control,
+            control_rx,
+            metrics: crate::presentation::FrameSessionMetrics::new(true),
+            reconnect_policy: Some(policy),
+            validator: Box::new(|_, _, _| Ok(())),
+            error_sink: Box::new(|_| {}),
+            target_buffer: Duration::ZERO,
+            drain_timeout: Duration::ZERO,
+            pending_frame: None,
+            clock: DriverInputs::system_clock(),
+        };
+
+        let result = reconnect(
+            &mut inputs,
+            &mut Adapter,
+            &mut LoopState::default(),
+            Error::disconnected("test"),
+        );
+
+        assert_eq!(result, Err(SessionExit::Disconnected));
+        assert_eq!(*events.lock().unwrap(), vec!["close", "attempt", "close"]);
     }
 
     #[test]

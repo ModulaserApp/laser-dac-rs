@@ -221,8 +221,20 @@ impl SharedTransportState {
     }
 
     pub(crate) fn is_usable(&self) -> bool {
-        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        state.connected && !communication_stale(&state, Instant::now())
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // Once anyone has seen the connection as lost it stays lost. A device
+        // that answers again must be connected to afresh, not carried on with.
+        if communication_stale(&state, Instant::now()) {
+            state.connected = false;
+        }
+        state.connected
+    }
+
+    /// Pretend the device has been silent for longer than the timeout.
+    #[cfg(test)]
+    pub(crate) fn expire_comms(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.last_comms = Instant::now().checked_sub(COMMS_STALE_TIMEOUT * 2);
     }
 }
 
@@ -302,6 +314,15 @@ mod tests {
     fn transport_state_is_usable_while_comms_are_fresh() {
         let state = state_with_host_queue(0);
         assert!(state.is_usable());
+    }
+
+    #[test]
+    fn a_lost_connection_stays_lost_when_the_device_answers_again() {
+        let state = state_with_host_queue(0);
+        state.expire_comms();
+        assert!(!state.is_usable());
+        state.inner.lock().unwrap().last_comms = Some(Instant::now());
+        assert!(!state.is_usable());
     }
 
     #[test]
