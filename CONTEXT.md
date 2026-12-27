@@ -20,6 +20,9 @@ A single laser sample: normalized `(x, y)` plus 16-bit RGB and intensity. The cr
 ### Frame
 An ordered sequence of [Points](#point) representing one logical image. `Frame` (in `src/presentation/`) wraps an `Arc<Vec<LaserPoint>>` and is cheap to clone.
 
+### Cut
+Replacing the [Frame](#frame) that is playing before its end (`FrameSession::cut_to`), where a frame otherwise plays to its end first. The next slice holds the beam where the last one ended, travels to the new frame, and is dark until it gets there. Points the [DAC](#dac) already has still play. Not the same as a disarm: the output stays open and the session keeps drawing.
+
 ### Backend
 The runtime object that holds a connection to a single [DAC](#dac) and accepts writes. A backend implements `DacBackend` plus exactly one of `FifoBackend` (stream-of-points model) or `FrameSwapBackend` (whole-frame ping-pong model).
 

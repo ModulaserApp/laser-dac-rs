@@ -91,6 +91,11 @@ impl OutputModelAdapter for BlockingFifoAdapter {
             self.has_retain = true;
         }
 
+        // Making the slice, or waiting for the device, took time in which a cut
+        // can have been requested. Past this point the write is under way.
+        if ctx.control.is_cut_requested() {
+            source.blank_cached();
+        }
         // Blocking write: `try_write` stalls until the device ring accepts the
         // whole chunk, which is the pacing we rely on. The backend bounds the
         // stall (LaserCube USB: `Stream::data_write_timeout`) and reports a

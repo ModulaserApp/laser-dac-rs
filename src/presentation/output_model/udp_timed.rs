@@ -130,6 +130,11 @@ impl OutputModelAdapter for UdpTimedAdapter {
             self.has_retain = true;
         }
 
+        // Making the slice, or waiting for the device, took time in which a cut
+        // can have been requested. Past this point the write is under way.
+        if ctx.control.is_cut_requested() {
+            source.blank_cached();
+        }
         let (n, outcome) = match source.cached_slice() {
             Some(slice) => (slice.len(), ctx.backend.try_write(pps, slice)),
             None => {
