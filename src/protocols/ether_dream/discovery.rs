@@ -232,6 +232,65 @@ mod tests {
         assert!(Instant::now() >= near);
     }
 
+    /// The id and the address come from the same datagram, so the only way to
+    /// pick a different device than a full scan is to pick a different datagram.
+    #[test]
+    fn collect_picks_the_same_broadcast_as_a_full_scan() {
+        use crate::protocols::ether_dream::protocol::WriteBytes;
+        use std::net::UdpSocket;
+
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for _ in 0..4 {
+            // Several broadcasts per id, told apart by their buffer capacity.
+            let packets: Vec<Vec<u8>> = (0..12u16)
+                .map(|n| {
+                    let mut packet = Vec::new();
+                    packet
+                        .write_bytes(DacBroadcast {
+                            mac_address: [2, 0, 0, 0, 0, below(4) as u8],
+                            hw_revision: 2,
+                            sw_revision: 2,
+                            buffer_capacity: 1000 + n,
+                            max_point_rate: 50_000,
+                            dac_status: idle_status(),
+                        })
+                        .unwrap();
+                    if below(5) == 0 {
+                        packet.truncate(20);
+                    }
+                    packet
+                })
+                .collect();
+            let run = |window: Duration, wanted: Option<&str>| {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+                sender.connect(socket.local_addr().unwrap()).unwrap();
+                let mut rx = RecvDacBroadcasts {
+                    udp_socket: socket,
+                    buffer: [0; RecvDacBroadcasts::BUFFER_LEN],
+                };
+                rx.set_timeout(Some(Duration::from_millis(20))).unwrap();
+                for packet in &packets {
+                    sender.send(packet).unwrap();
+                }
+                collect(&mut rx, Instant::now() + window, wanted)
+            };
+            let full = run(Duration::from_millis(400), None);
+            for device in &full {
+                let id = device.info().stable_id();
+                let found = run(Duration::from_secs(10), Some(id));
+                let found = found.iter().find(|d| d.info().answers_to(id)).unwrap();
+                assert_eq!(format!("{device:?}"), format!("{found:?}"));
+            }
+        }
+    }
+
     /// Regression: scan results reported the 1799-point default instead of
     /// the capacity and rate the DAC advertised.
     #[test]

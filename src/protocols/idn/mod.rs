@@ -244,9 +244,13 @@ impl ServerScanner {
     ///
     /// Service maps are requested while scan responses keep coming in, so a
     /// candidate that stays silent or turns out to be the wrong one cannot hide
-    /// another. When the window closes without a match, the candidates get the
-    /// same patient query as in [`scan`](Self::scan), so nothing `scan` would
-    /// find is missed and an absent server takes no longer.
+    /// another. A service map counts only if it comes from the address that was
+    /// asked and no later request to that server has been answered. Only a
+    /// complete one ends the search.
+    ///
+    /// When the window closes without a match, the candidates get the same
+    /// patient query as in [`scan`](Self::scan), so nothing `scan` would find is
+    /// missed and an absent server takes no longer.
     fn find(
         &mut self,
         timeout: Duration,
@@ -258,7 +262,7 @@ impl ServerScanner {
 
         let mut servers: HashMap<[u8; 16], ServerInfo> = HashMap::new();
         let mut addr_to_unit: HashMap<SocketAddr, [u8; 16]> = HashMap::new();
-        let mut requested_by_sequence: HashMap<u16, [u8; 16]> = HashMap::new();
+        let mut unanswered: Vec<ServiceMapRequest> = Vec::new();
         let mut asked_this_burst: HashSet<[u8; 16]> = HashSet::new();
 
         let burst_interval = timeout / SCAN_BURSTS.max(1);
@@ -277,14 +281,15 @@ impl ServerScanner {
             let received_any = self.poll_sockets(|data, src_addr| {
                 if let Some((response, src_addr)) = Self::process_scan_response(data, &src_addr) {
                     Self::record_server(&mut servers, &mut addr_to_unit, response, src_addr);
-                } else if let Some((sequence, relays, services)) = parse_service_map(data) {
-                    let server = requested_by_sequence
-                        .get(&sequence)
-                        .and_then(|unit_id| servers.get_mut(unit_id));
-                    if let Some(server) = server {
-                        server.relays = relays;
-                        server.services = services;
-                        if hit.is_none() && found(server) {
+                } else if let Some(map) = parse_service_map(data) {
+                    let Some(unit_id) = take_answered(&mut unanswered, map.sequence, src_addr)
+                    else {
+                        return;
+                    };
+                    if let Some(server) = servers.get_mut(&unit_id) {
+                        server.relays = map.relays;
+                        server.services = map.services;
+                        if hit.is_none() && map.complete && found(server) {
                             hit = Some(server.clone());
                         }
                     }
@@ -295,7 +300,11 @@ impl ServerScanner {
                 if let Some(&addr) = server.addresses.first() {
                     if asked_this_burst.insert(server.unit_id) {
                         if let Ok(sequence) = self.request_service_map(addr) {
-                            requested_by_sequence.insert(sequence, server.unit_id);
+                            unanswered.push(ServiceMapRequest {
+                                sequence,
+                                address: addr,
+                                unit_id: server.unit_id,
+                            });
                         }
                     }
                 }
@@ -448,7 +457,7 @@ impl ServerScanner {
 
             let seq = self.request_service_map(addr)?;
 
-            match self.recv_service_map(seq) {
+            match self.recv_service_map(seq, addr) {
                 Ok((relays, services)) => {
                     server.relays = relays;
                     server.services = services;
@@ -481,12 +490,14 @@ impl ServerScanner {
         Ok(seq)
     }
 
-    /// Receive the service-map response matching `expected_seq`, discarding
-    /// non-matching datagrams until the per-attempt deadline.
+    /// Receive the service-map response matching `expected_seq` from
+    /// `expected_addr`, discarding other datagrams until the per-attempt
+    /// deadline.
     #[allow(clippy::type_complexity)]
     fn recv_service_map(
         &mut self,
         expected_seq: u16,
+        expected_addr: SocketAddr,
     ) -> io::Result<(Vec<RelayInfo>, Vec<ServiceInfo>)> {
         let deadline = Instant::now() + SERVICEMAP_TIMEOUT;
         loop {
@@ -499,8 +510,8 @@ impl ServerScanner {
             }
             self.unicast_socket.set_read_timeout(Some(remaining))?;
 
-            let len = match self.unicast_socket.recv_from(&mut self.buffer) {
-                Ok((len, _src)) => len,
+            let (len, src_addr) = match self.unicast_socket.recv_from(&mut self.buffer) {
+                Ok(received) => received,
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
@@ -513,9 +524,12 @@ impl ServerScanner {
                 Err(e) => return Err(e),
             };
 
-            if let Some((sequence, relays, services)) = parse_service_map(&self.buffer[..len]) {
-                if sequence == expected_seq {
-                    return Ok((relays, services));
+            if src_addr != expected_addr {
+                continue;
+            }
+            if let Some(map) = parse_service_map(&self.buffer[..len]) {
+                if map.sequence == expected_seq {
+                    return Ok((map.relays, map.services));
                 }
             }
         }
@@ -648,9 +662,45 @@ impl ServerScanner {
     }
 }
 
-/// Parse a service-map response into its sequence number, relays and services.
-/// `None` for any other packet.
-fn parse_service_map(data: &[u8]) -> Option<(u16, Vec<RelayInfo>, Vec<ServiceInfo>)> {
+struct ServiceMapRequest {
+    sequence: u16,
+    address: SocketAddr,
+    unit_id: [u8; 16],
+}
+
+/// Match a service map to the request it answers and return the server that was
+/// asked. Forgets that request and the earlier ones to the same server, so that
+/// an older answer arriving later is not taken for the current one.
+///
+/// `unanswered` is in the order the requests were sent.
+fn take_answered(
+    unanswered: &mut Vec<ServiceMapRequest>,
+    sequence: u16,
+    src_addr: SocketAddr,
+) -> Option<[u8; 16]> {
+    let answered = unanswered
+        .iter()
+        .position(|r| r.sequence == sequence && r.address == src_addr)?;
+    let unit_id = unanswered[answered].unit_id;
+    let mut index = 0;
+    unanswered.retain(|request| {
+        let superseded = index <= answered && request.unit_id == unit_id;
+        index += 1;
+        !superseded
+    });
+    Some(unit_id)
+}
+
+struct ServiceMap {
+    sequence: u16,
+    relays: Vec<RelayInfo>,
+    services: Vec<ServiceInfo>,
+    /// Whether every entry the header announces was there in full.
+    complete: bool,
+}
+
+/// Parse a service-map response. `None` for any other packet.
+fn parse_service_map(data: &[u8]) -> Option<ServiceMap> {
     let mut cursor = data;
     let header: PacketHeader = cursor.read_bytes().ok()?;
     if header.command != IDNCMD_SERVICEMAP_RESPONSE {
@@ -660,7 +710,8 @@ fn parse_service_map(data: &[u8]) -> Option<(u16, Vec<RelayInfo>, Vec<ServiceInf
     let map_header: ServiceMapResponseHeader = cursor.read_bytes().ok()?;
     let header_extra =
         (map_header.struct_size as usize).saturating_sub(ServiceMapResponseHeader::SIZE_BYTES);
-    if header_extra > 0 && cursor.len() >= header_extra {
+    let header_fits = cursor.len() >= header_extra;
+    if header_fits {
         cursor = &cursor[header_extra..];
     }
 
@@ -679,7 +730,16 @@ fn parse_service_map(data: &[u8]) -> Option<(u16, Vec<RelayInfo>, Vec<ServiceInf
         ServiceInfo::from_entry,
     )
     .ok()?;
-    Some((header.sequence, relays, services))
+    let complete = header_fits
+        && entry_size >= ServiceMapEntry::SIZE_BYTES
+        && relays.len() == map_header.relay_entry_count as usize
+        && services.len() == map_header.service_entry_count as usize;
+    Some(ServiceMap {
+        sequence: header.sequence,
+        relays,
+        services,
+        complete,
+    })
 }
 
 /// Parse a sequence of service map entries from a cursor, advancing it past each entry.

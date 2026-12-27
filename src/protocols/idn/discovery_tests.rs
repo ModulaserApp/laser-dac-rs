@@ -39,10 +39,12 @@ struct Unit {
     unit_id: [u8; 16],
     hostname: &'static str,
     services: Vec<(u8, u8, &'static str)>,
-    /// Service-map requests to leave unanswered before the first answer.
-    drop_maps: usize,
-    /// Answer the first service-map request with its last entry cut off.
-    truncate_first_map: bool,
+    /// What to send for the latest service-map request, given the sequence
+    /// numbers of all requests so far.
+    reply: fn(&Unit, &[u16]) -> Vec<Vec<u8>>,
+    /// Before this unit answers a service-map request, the next unit answers it
+    /// too, with its own services and from its own address.
+    crosstalk: bool,
     /// Precede each scan response with packets that are not one.
     garbage_first: bool,
 }
@@ -53,8 +55,8 @@ impl Unit {
             unit_id,
             hostname,
             services: vec![(1, LASER, "Main")],
-            drop_maps: 0,
-            truncate_first_map: false,
+            reply: |unit, sequences| vec![unit.service_map(*sequences.last().unwrap())],
+            crosstalk: false,
             garbage_first: false,
         }
     }
@@ -117,6 +119,12 @@ impl Unit {
     }
 }
 
+/// Cut off the last entry, as when a datagram arrives incomplete.
+fn cut_off(mut map: Vec<u8>) -> Vec<u8> {
+    map.truncate(map.len() - 4);
+    map
+}
+
 struct Network {
     /// Where scan requests go. Unit `i` answers from `addresses[i]`.
     addresses: Vec<SocketAddr>,
@@ -148,6 +156,7 @@ impl Network {
             let (online, stop) = (online.clone(), stop.clone());
             move || {
                 let mut buf = [0u8; 1500];
+                let mut sequences = vec![Vec::new(); units.len()];
                 while !stop.load(Ordering::SeqCst) {
                     for (i, socket) in sockets.iter().enumerate() {
                         let Ok((len, client)) = socket.recv_from(&mut buf) else {
@@ -173,15 +182,16 @@ impl Network {
                             }
                             IDNCMD_SERVICEMAP_REQUEST => {
                                 let unit = &units[i];
-                                let earlier = maps[i].fetch_add(1, Ordering::SeqCst);
-                                if earlier < unit.drop_maps {
-                                    continue;
+                                maps[i].fetch_add(1, Ordering::SeqCst);
+                                sequences[i].push(header.sequence);
+                                if unit.crosstalk {
+                                    let next = (i + 1) % units.len();
+                                    let map = units[next].service_map(header.sequence);
+                                    sockets[next].send_to(&map, client).unwrap();
                                 }
-                                let mut map = unit.service_map(header.sequence);
-                                if unit.truncate_first_map && earlier == 0 {
-                                    map.truncate(map.len() - 4);
+                                for map in (unit.reply)(unit, &sequences[i]) {
+                                    socket.send_to(&map, client).unwrap();
                                 }
-                                socket.send_to(&map, client).unwrap();
                             }
                             _ => {}
                         }
@@ -304,7 +314,7 @@ fn shared_hostname_does_not_stop_at_a_server_that_cannot_match() {
     let mut without_laser = Unit::new(UNIT_A, "factory");
     without_laser.services = vec![(1, DMX, "Fog")];
     let mut silent = Unit::new([0xcc; 16], "factory");
-    silent.drop_maps = usize::MAX;
+    silent.reply = |_, _| Vec::new();
     let network = Network::start(vec![without_laser, silent, Unit::new(UNIT_B, "factory")]);
 
     let devices = network.discoverer(LONG_WINDOW).scan_for("idn:factory");
@@ -336,20 +346,100 @@ fn malformed_and_truncated_answers_do_not_end_the_search() {
     let mut unit = Unit::new(UNIT_A, "dual");
     unit.services = vec![(1, LASER, "Left"), (2, LASER, "Right")];
     unit.garbage_first = true;
-    unit.truncate_first_map = true;
+    unit.reply = |unit, sequences| match sequences {
+        [first] => vec![cut_off(unit.service_map(*first))],
+        _ => vec![unit.service_map(*sequences.last().unwrap())],
+    };
+
+    // Service 1 is readable in the cut-off list, service 2 is not.
+    for (service, name) in [(1, "127.0.0.1 (Left)"), (2, "127.0.0.1 (Right)")] {
+        let network = Network::start(vec![unit.clone()]);
+        let wanted = id(UNIT_A, service);
+        let device = pick(network.discoverer(SHORT_WINDOW).scan_for(&wanted), &wanted).unwrap();
+        assert_eq!(device.name(), name);
+    }
+}
+
+#[test]
+fn service_list_that_is_always_cut_off_gives_the_full_scan_result() {
+    let mut unit = Unit::new(UNIT_A, "dual");
+    unit.services = vec![(1, LASER, "Left"), (2, LASER, "Right")];
+    unit.reply = |unit, sequences| vec![cut_off(unit.service_map(*sequences.last().unwrap()))];
     let network = Network::start(vec![unit]);
 
-    let wanted = id(UNIT_A, 2);
-    let device = pick(network.discoverer(SHORT_WINDOW).scan_for(&wanted), &wanted).unwrap();
+    let wanted = id(UNIT_A, 1);
+    let full = pick(network.discoverer(SHORT_WINDOW).scan(), &wanted).unwrap();
+    let found = pick(network.discoverer(SHORT_WINDOW).scan_for(&wanted), &wanted).unwrap();
+    assert_eq!(format!("{:?}", full.info()), format!("{:?}", found.info()));
+}
 
-    assert_eq!(device.name(), "127.0.0.1 (Right)");
+#[test]
+fn service_map_from_another_address_is_ignored() {
+    let mut without_laser = Unit::new(UNIT_A, "factory");
+    without_laser.services = vec![(1, DMX, "Fog")];
+    without_laser.crosstalk = true;
+    let network = Network::start(vec![without_laser, Unit::new(UNIT_B, "factory")]);
+
+    let wrong = id(UNIT_A, 1);
+    assert!(pick(network.discoverer(SHORT_WINDOW).scan(), &wrong).is_none());
+    assert!(pick(network.discoverer(SHORT_WINDOW).scan_for(&wrong), &wrong).is_none());
+
+    for devices in [
+        network.discoverer(SHORT_WINDOW).scan(),
+        network.discoverer(LONG_WINDOW).scan_for("idn:factory"),
+    ] {
+        let device = pick(devices, "idn:factory").unwrap();
+        assert_eq!(device.info().stable_id(), id(UNIT_B, 1));
+    }
+}
+
+#[test]
+fn older_service_map_does_not_replace_a_newer_one() {
+    let mut unit = Unit::new(UNIT_A, "factory");
+    unit.services = vec![(1, DMX, "Fog")];
+    // The answer to the first request, when the unit still offered a laser,
+    // arrives after the answer to the second.
+    unit.reply = |unit, sequences| match sequences {
+        [_] => Vec::new(),
+        [old, new] => vec![
+            unit.service_map(*new),
+            Unit::new(unit.unit_id, unit.hostname).service_map(*old),
+        ],
+        _ => vec![unit.service_map(*sequences.last().unwrap())],
+    };
+    let network = Network::start(vec![unit]);
+
+    let devices = network.discoverer(SHORT_WINDOW).scan_for("idn:factory");
+
+    assert!(pick(devices, "idn:factory").is_none());
+}
+
+#[test]
+fn answer_slower_than_the_repeat_interval_is_still_used() {
+    let mut unit = Unit::new(UNIT_A, "a");
+    unit.reply = |unit, sequences| match sequences {
+        [.., earlier, _] => vec![unit.service_map(*earlier)],
+        _ => Vec::new(),
+    };
+    let network = Network::start(vec![unit]);
+
+    let wanted = id(UNIT_A, 1);
+    let devices = network.discoverer(Duration::from_secs(3)).scan_for(&wanted);
+
+    assert!(pick(devices, &wanted).is_some());
+    assert_eq!(network.maps(0), 2);
 }
 
 #[test]
 fn lost_service_maps_are_retried_after_the_window() {
     let mut unit = Unit::new(UNIT_A, "a");
     // One per scan request, so every query inside the window goes unanswered.
-    unit.drop_maps = super::SCAN_BURSTS as usize;
+    unit.reply = |unit, sequences| {
+        if sequences.len() <= super::SCAN_BURSTS as usize {
+            return Vec::new();
+        }
+        vec![unit.service_map(*sequences.last().unwrap())]
+    };
     let network = Network::start(vec![unit]);
 
     let wanted = id(UNIT_A, 1);
@@ -377,7 +467,7 @@ fn address_restricted_search_tries_each_address_in_order() {
 }
 
 /// Pseudo-random networks: shared unit ids and hostnames, any mix of services,
-/// garbage before answers. Every id must resolve as a full scan resolves it.
+/// garbage before answers, units answering for each other. Every id must resolve as a full scan resolves it.
 #[test]
 fn random_networks_resolve_like_a_full_scan() {
     const WINDOW: Duration = Duration::from_millis(400);
@@ -401,6 +491,7 @@ fn random_networks_resolve_like_a_full_scan() {
                     .map(|id| (id, [LASER, DMX][pick_below(2) as usize], "Out"))
                     .collect();
                 unit.garbage_first = pick_below(2) == 0;
+                unit.crosstalk = pick_below(2) == 0;
                 unit
             })
             .collect();
