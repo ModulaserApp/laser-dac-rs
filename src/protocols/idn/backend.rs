@@ -34,6 +34,35 @@ const CONNECT_PING_TIMEOUT: Duration = Duration::from_millis(300);
 /// Number of extra ping retries at `connect()` before giving up.
 const CONNECT_PING_RETRIES: u32 = 2;
 
+/// How long the worker plays dark points when output ends, before it closes the
+/// session.
+///
+/// A receiver cannot be relied on to go dark when points run out, so the last
+/// points it draws must be dark. The length covers [`DARK_CONFIRMED`] and lost
+/// packets, and gives the lit points that the receiver still buffers time to
+/// play before the close.
+const DARK_TAIL: Duration = Duration::from_millis(60);
+
+/// How much of the dark tail the receiver must acknowledge. OpenIDN cuts the
+/// stream into slices of up to 15 ms and drops the last one if it is not full, so
+/// it takes 30 ms to be sure of a whole dark slice.
+const DARK_CONFIRMED: Duration = Duration::from_millis(30);
+
+/// The dark tail goes on until [`DARK_CONFIRMED`] is reached, but once the
+/// backend disconnects no longer than this.
+const DARK_TAIL_MAX: Duration = Duration::from_millis(150);
+
+/// After a stop the connection stays open, so the dark tail can go on longer.
+/// A receiver that confirmed none of it by then is treated as dead.
+const DARK_GIVE_UP: Duration = Duration::from_secs(2);
+
+/// Length of one datagram of the dark tail.
+const DARK_CHUNK: Duration = Duration::from_millis(5);
+
+/// Lowest rate of the dark tail, so that the 20 samples a chunk needs at least
+/// fit in [`DARK_CHUNK`]. The dark point stands still, so its rate is free.
+const DARK_MIN_PPS: u32 = 5_000;
+
 struct WorkerRuntime {
     tx: mpsc::SyncSender<WorkerCommand>,
     connected: Arc<AtomicBool>,
@@ -53,6 +82,44 @@ impl ChunkPoints {
             ChunkPoints::Xyrgbi(v) => v.len(),
             ChunkPoints::HighRes(v) => v.len(),
             ChunkPoints::Extended(v) => v.len(),
+        }
+    }
+
+    fn last_position(&self) -> Option<(i16, i16)> {
+        match self {
+            ChunkPoints::Xyrgbi(v) => v.last().map(|p| (p.x, p.y)),
+            ChunkPoints::HighRes(v) => v.last().map(|p| (p.x, p.y)),
+            ChunkPoints::Extended(v) => v.last().map(|p| (p.x, p.y)),
+        }
+    }
+
+    /// `len` dark points standing still at `(x, y)`.
+    fn dark((x, y): (i16, i16), len: usize, format: PointFormat) -> Self {
+        match format {
+            PointFormat::Xyrgbi => ChunkPoints::Xyrgbi(vec![
+                PointXyrgbi {
+                    x,
+                    y,
+                    ..Default::default()
+                };
+                len
+            ]),
+            PointFormat::XyrgbHighRes => ChunkPoints::HighRes(vec![
+                PointXyrgbHighRes {
+                    x,
+                    y,
+                    ..Default::default()
+                };
+                len
+            ]),
+            PointFormat::Extended => ChunkPoints::Extended(vec![
+                PointExtended {
+                    x,
+                    y,
+                    ..Default::default()
+                };
+                len
+            ]),
         }
     }
 }
@@ -134,6 +201,11 @@ trait WorkerStream {
     /// Send the frame requesting an acknowledgment; returns whether the ACK
     /// was received within `timeout` (used for liveness detection).
     fn write_frame_with_ack(&mut self, points: &ChunkPoints, timeout: Duration) -> bool;
+    /// Send the frame requesting an acknowledgment, without waiting for it.
+    /// Returns the sequence number to pass to `next_ack`.
+    fn write_frame_requesting_ack(&mut self, points: &ChunkPoints) -> Option<u16>;
+    /// Wait for an acknowledgment of one of `seqs` and return which one it was.
+    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> Option<u16>;
     /// Send a ping and report whether a response arrived within `timeout`.
     fn ping(&mut self, timeout: Duration) -> bool;
     fn close(&mut self);
@@ -176,6 +248,18 @@ impl WorkerStream for stream::Stream {
                 stream::Stream::write_frame_with_ack(self, v, timeout).is_ok()
             }
         }
+    }
+
+    fn write_frame_requesting_ack(&mut self, points: &ChunkPoints) -> Option<u16> {
+        match points {
+            ChunkPoints::Xyrgbi(v) => stream::Stream::write_frame_requesting_ack(self, v).ok(),
+            ChunkPoints::HighRes(v) => stream::Stream::write_frame_requesting_ack(self, v).ok(),
+            ChunkPoints::Extended(v) => stream::Stream::write_frame_requesting_ack(self, v).ok(),
+        }
+    }
+
+    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> Option<u16> {
+        stream::Stream::recv_acknowledge_of(self, seqs, timeout).ok()
     }
 
     fn ping(&mut self, timeout: Duration) -> bool {
@@ -348,6 +432,10 @@ impl DacBackend for IdnBackend {
         Ok(())
     }
 
+    /// Blocks while the worker plays the dark tail: 60 ms normally, 150 ms if
+    /// the receiver does not answer, plus 100 ms if a liveness check is running.
+    /// To end several outputs at once, `stop` them all first; their dark tails
+    /// then play at the same time.
     fn disconnect(&mut self) -> Result<()> {
         if let Some(mut runtime) = self.runtime.take() {
             let _ = runtime.tx.send(WorkerCommand::Shutdown);
@@ -376,6 +464,14 @@ impl DacBackend for IdnBackend {
 
     fn set_shutter(&mut self, _open: bool) -> Result<()> {
         Ok(())
+    }
+}
+
+impl Drop for IdnBackend {
+    /// Waits for the worker, so a program that exits right away does not cut the
+    /// dark tail short.
+    fn drop(&mut self) {
+        let _ = self.disconnect();
     }
 }
 
@@ -413,13 +509,109 @@ impl FifoBackend for IdnBackend {
     }
 }
 
-fn blank_chunk(pps: u32, format: PointFormat) -> QueuedChunk {
-    let points = match format {
-        PointFormat::Xyrgbi => ChunkPoints::Xyrgbi(vec![PointXyrgbi::default(); 10]),
-        PointFormat::XyrgbHighRes => ChunkPoints::HighRes(vec![PointXyrgbHighRes::default(); 10]),
-        PointFormat::Extended => ChunkPoints::Extended(vec![PointExtended::default(); 10]),
-    };
-    QueuedChunk { pps, points }
+/// Commands taken from the scheduler that the worker still has to carry out.
+#[derive(Default)]
+struct Pending {
+    chunks: VecDeque<QueuedChunk>,
+    go_dark: bool,
+    shutdown: bool,
+}
+
+impl Pending {
+    fn apply(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Chunk(chunk) => {
+                self.chunks.push_back(chunk);
+                self.go_dark = false;
+            }
+            WorkerCommand::Stop => {
+                self.chunks.clear();
+                self.go_dark = true;
+            }
+            WorkerCommand::Shutdown => self.shutdown = true,
+        }
+    }
+
+    fn take_from(&mut self, rx: &mpsc::Receiver<WorkerCommand>) {
+        while !self.shutdown {
+            match rx.try_recv() {
+                Ok(cmd) => self.apply(cmd),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.shutdown = true,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DarkTail {
+    /// The receiver acknowledged enough of it.
+    Confirmed,
+    /// The time limit passed first.
+    Unconfirmed,
+    /// New output arrived.
+    Interrupted,
+}
+
+/// Play dark points at `position` in real time, until the receiver acknowledged
+/// enough of them, new output arrives or the time limit passes.
+///
+/// It takes commands meanwhile: a shutdown does not cut the tail short, but
+/// lowers its limit from [`DARK_GIVE_UP`] to [`DARK_TAIL_MAX`].
+///
+/// Every datagram carries new points, so a lost one is made up for by the next
+/// instead of being sent again: receivers reject a repeated timestamp.
+fn play_dark_tail<S: WorkerStream>(
+    stream: &mut S,
+    position: (i16, i16),
+    format: PointFormat,
+    pending: &mut Pending,
+    rx: &mpsc::Receiver<WorkerCommand>,
+) -> DarkTail {
+    let pps = stream.scan_speed().max(DARK_MIN_PPS);
+    stream.set_scan_speed(pps);
+    // A datagram that also carries the channel configuration holds less.
+    const CONFIG_POINTS: usize = 10;
+    let len = ((pps as f64 * DARK_CHUNK.as_secs_f64()) as usize)
+        .min(max_points_per_chunk_for(format) - CONFIG_POINTS);
+    let chunk = ChunkPoints::dark(position, len, format);
+    let chunk_time = Duration::from_secs_f64(len as f64 / pps as f64);
+
+    let start = Instant::now();
+    let mut played = Duration::ZERO;
+    let mut unacknowledged = Vec::new();
+    let mut acknowledged = Duration::ZERO;
+    loop {
+        pending.take_from(rx);
+        let limit = if pending.shutdown {
+            DARK_TAIL_MAX
+        } else if pending.chunks.is_empty() {
+            DARK_GIVE_UP
+        } else {
+            return DarkTail::Interrupted;
+        };
+        if played >= DARK_TAIL && acknowledged >= DARK_CONFIRMED {
+            return DarkTail::Confirmed;
+        }
+        if played >= limit {
+            return DarkTail::Unconfirmed;
+        }
+        // A failed send is not final: on UDP it often reports that an earlier
+        // datagram was refused.
+        unacknowledged.extend(stream.write_frame_requesting_ack(&chunk));
+        played += chunk_time;
+
+        let next = start + played;
+        while acknowledged < DARK_CONFIRMED {
+            let timeout = next.saturating_duration_since(Instant::now());
+            let Some(seq) = stream.next_ack(&unacknowledged, timeout) else {
+                break;
+            };
+            unacknowledged.retain(|s| *s != seq);
+            acknowledged += chunk_time;
+        }
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+    }
 }
 
 fn worker_loop<S: WorkerStream>(
@@ -429,8 +621,9 @@ fn worker_loop<S: WorkerStream>(
     point_format: PointFormat,
     pool: Arc<ChunkBufferPool>,
 ) {
-    let mut queue = VecDeque::new();
-    let mut last_pps = stream.scan_speed();
+    let mut pending = Pending::default();
+    // Where the last chunk left the mirrors, until a dark tail followed it.
+    let mut maybe_lit: Option<(i16, i16)> = None;
 
     // Liveness tracking. Data sends are periodically upgraded to ACK requests
     // (and idle intervals send a ping); after `MAX_CONSECUTIVE_ACK_MISSES`
@@ -439,27 +632,35 @@ fn worker_loop<S: WorkerStream>(
     let mut last_ack_check: Option<Instant> = None;
     let mut misses: u32 = 0;
 
-    'worker: loop {
-        loop {
-            match rx.try_recv() {
-                Ok(cmd) => {
-                    if !handle_worker_command(cmd, &mut queue, last_pps, point_format) {
-                        break 'worker;
+    loop {
+        pending.take_from(&rx);
+        if pending.shutdown {
+            break;
+        }
+
+        if std::mem::take(&mut pending.go_dark) {
+            if let Some(position) = maybe_lit {
+                match play_dark_tail(&mut stream, position, point_format, &mut pending, &rx) {
+                    DarkTail::Confirmed => maybe_lit = None,
+                    DarkTail::Interrupted => {}
+                    DarkTail::Unconfirmed => {
+                        maybe_lit = None;
+                        log::warn!("idn worker: no answer to the dark points; closing");
+                        break;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break 'worker,
+                continue;
             }
         }
 
-        if let Some(mut chunk) = queue.pop_front() {
-            let remaining = queue.len();
+        if let Some(mut chunk) = pending.chunks.pop_front() {
+            let remaining = pending.chunks.len();
             log::trace!(
                 "idn worker: sending {} pts, {} queued behind",
                 chunk.points.len(),
                 remaining,
             );
-            last_pps = chunk.pps;
+            maybe_lit = chunk.points.last_position().or(maybe_lit);
             stream.set_scan_speed(chunk.pps);
 
             let now = Instant::now();
@@ -492,11 +693,7 @@ fn worker_loop<S: WorkerStream>(
         }
 
         match rx.recv_timeout(stream::KEEPALIVE_INTERVAL) {
-            Ok(cmd) => {
-                if !handle_worker_command(cmd, &mut queue, last_pps, point_format) {
-                    break;
-                }
-            }
+            Ok(cmd) => pending.apply(cmd),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stream.needs_keepalive() && !stream.send_keepalive() {
                     break;
@@ -525,6 +722,10 @@ fn worker_loop<S: WorkerStream>(
     }
 
     connected.store(false, Ordering::Release);
+    if let Some(position) = maybe_lit {
+        pending.shutdown = true;
+        play_dark_tail(&mut stream, position, point_format, &mut pending, &rx);
+    }
     stream.close();
 }
 
@@ -539,37 +740,17 @@ fn liveness_check_due(last_ack_check: Option<Instant>, misses: u32, now: Instant
         }
 }
 
-fn handle_worker_command(
-    cmd: WorkerCommand,
-    queue: &mut VecDeque<QueuedChunk>,
-    last_pps: u32,
-    point_format: PointFormat,
-) -> bool {
-    match cmd {
-        WorkerCommand::Chunk(chunk) => {
-            queue.push_back(chunk);
-            true
-        }
-        WorkerCommand::Stop => {
-            queue.clear();
-            queue.push_back(blank_chunk(last_pps, point_format));
-            true
-        }
-        WorkerCommand::Shutdown => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_worker_command, worker_loop, ChunkBufferPool, ChunkPoints, QueuedChunk,
-        WorkerCommand, WorkerStream, MAX_CONSECUTIVE_ACK_MISSES,
+        worker_loop, ChunkBufferPool, ChunkPoints, Pending, QueuedChunk, WorkerCommand,
+        WorkerStream, DARK_CHUNK, DARK_GIVE_UP, DARK_TAIL, DARK_TAIL_MAX,
+        MAX_CONSECUTIVE_ACK_MISSES,
     };
     use crate::point::LaserPoint;
     use crate::protocols::idn::dac::stream::PointFormat;
     use crate::protocols::idn::dac::{ServerInfo, ServiceInfo, ServiceType};
     use crate::protocols::idn::protocol::PointXyrgbi;
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
@@ -627,6 +808,15 @@ mod tests {
             self.ack_ok.load(Ordering::Acquire)
         }
 
+        fn write_frame_requesting_ack(&mut self, _points: &ChunkPoints) -> Option<u16> {
+            Some(self.writes.fetch_add(1, Ordering::Acquire) as u16)
+        }
+
+        fn next_ack(&mut self, seqs: &[u16], _timeout: Duration) -> Option<u16> {
+            let first = seqs.first().copied();
+            first.filter(|_| self.ack_ok.load(Ordering::Acquire))
+        }
+
         fn ping(&mut self, _timeout: Duration) -> bool {
             self.ack_ok.load(Ordering::Acquire)
         }
@@ -653,30 +843,254 @@ mod tests {
     }
 
     #[test]
-    fn handle_worker_command_stop_replaces_backlog_with_blank() {
-        let mut queue = VecDeque::new();
+    fn stop_discards_queued_chunks() {
+        let mut pending = Pending::default();
+        pending.apply(WorkerCommand::Chunk(test_chunk(30_000, 179)));
+        pending.apply(WorkerCommand::Chunk(test_chunk(30_000, 179)));
+        pending.apply(WorkerCommand::Stop);
+        assert!(pending.chunks.is_empty());
+        assert!(pending.go_dark);
 
-        assert!(handle_worker_command(
-            WorkerCommand::Chunk(test_chunk(30_000, 179)),
-            &mut queue,
-            30_000,
-            PointFormat::Xyrgbi,
-        ));
-        assert!(handle_worker_command(
-            WorkerCommand::Chunk(test_chunk(30_000, 179)),
-            &mut queue,
-            30_000,
-            PointFormat::Xyrgbi,
-        ));
+        pending.apply(WorkerCommand::Chunk(test_chunk(30_000, 179)));
+        assert_eq!(pending.chunks.len(), 1);
+        assert!(!pending.go_dark, "new output replaces the dark tail");
+    }
 
-        assert!(handle_worker_command(
-            WorkerCommand::Stop,
-            &mut queue,
-            30_000,
+    #[derive(Clone, Debug, PartialEq)]
+    enum Sent {
+        Lit,
+        Dark(Duration),
+        Closed,
+    }
+
+    /// Logs what the worker sends. Every packet is acknowledged, or none is.
+    struct LogStream {
+        scan_speed: u32,
+        log: Arc<std::sync::Mutex<Vec<Sent>>>,
+        ack_ok: bool,
+        send_ok: bool,
+    }
+
+    impl LogStream {
+        fn log(&self, points: &ChunkPoints) -> bool {
+            let dark = match points {
+                ChunkPoints::Xyrgbi(v) => v.iter().all(|p| (p.r, p.g, p.b, p.i) == (0, 0, 0, 0)),
+                ChunkPoints::HighRes(v) => v.iter().all(|p| (p.r, p.g, p.b) == (0, 0, 0)),
+                ChunkPoints::Extended(v) => v.iter().all(|p| {
+                    (p.r, p.g, p.b, p.i, p.u1, p.u2, p.u3, p.u4) == (0, 0, 0, 0, 0, 0, 0, 0)
+                }),
+            };
+            let time = Duration::from_secs_f64(points.len() as f64 / self.scan_speed as f64);
+            self.log
+                .lock()
+                .unwrap()
+                .push(if dark { Sent::Dark(time) } else { Sent::Lit });
+            self.send_ok || !dark
+        }
+    }
+
+    impl WorkerStream for LogStream {
+        fn scan_speed(&self) -> u32 {
+            self.scan_speed
+        }
+        fn set_scan_speed(&mut self, pps: u32) {
+            self.scan_speed = pps;
+        }
+        fn needs_keepalive(&self) -> bool {
+            true
+        }
+        fn send_keepalive(&mut self) -> bool {
+            true
+        }
+        fn write_frame(&mut self, points: &ChunkPoints) -> bool {
+            self.log(points)
+        }
+        fn write_frame_with_ack(&mut self, points: &ChunkPoints, _timeout: Duration) -> bool {
+            self.log(points) && self.ack_ok
+        }
+        fn write_frame_requesting_ack(&mut self, points: &ChunkPoints) -> Option<u16> {
+            let seq = self.log.lock().unwrap().len() as u16;
+            self.log(points).then_some(seq)
+        }
+        fn next_ack(&mut self, seqs: &[u16], _timeout: Duration) -> Option<u16> {
+            seqs.first().copied().filter(|_| self.ack_ok)
+        }
+        fn ping(&mut self, _timeout: Duration) -> bool {
+            self.ack_ok
+        }
+        fn close(&mut self) {
+            self.log.lock().unwrap().push(Sent::Closed);
+        }
+    }
+
+    /// Run the worker over commands that are all waiting when it starts.
+    fn run_worker(
+        commands: Vec<WorkerCommand>,
+        format: PointFormat,
+        ack_ok: bool,
+        send_ok: bool,
+    ) -> Vec<Sent> {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::sync_channel(commands.len());
+        for command in commands {
+            tx.send(command).unwrap();
+        }
+        drop(tx);
+        worker_loop(
+            LogStream {
+                scan_speed: 30_000,
+                log: Arc::clone(&log),
+                ack_ok,
+                send_ok,
+            },
+            rx,
+            Arc::new(AtomicBool::new(true)),
+            format,
+            Arc::new(ChunkBufferPool::new()),
+        );
+        let sent = log.lock().unwrap().clone();
+        sent
+    }
+
+    fn lit_chunk(pps: u32, format: PointFormat) -> WorkerCommand {
+        let mut backend = test_backend();
+        backend.set_point_format(format);
+        let points = [LaserPoint::new(0.5, 0.5, 65535, 65535, 65535, 65535); 40];
+        WorkerCommand::Chunk(backend.build_chunk(pps, &points))
+    }
+
+    /// Run the worker on one lit chunk, then let `end` finish the output once
+    /// that chunk is sent.
+    fn run_lit_then(
+        pps: u32,
+        format: PointFormat,
+        ack_ok: bool,
+        send_ok: bool,
+        end: impl FnOnce(mpsc::SyncSender<WorkerCommand>, &std::sync::Mutex<Vec<Sent>>),
+    ) -> Vec<Sent> {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = LogStream {
+            scan_speed: 30_000,
+            log: Arc::clone(&log),
+            ack_ok,
+            send_ok,
+        };
+        let (tx, rx) = mpsc::sync_channel(8);
+        let worker = thread::spawn(move || {
+            worker_loop(
+                stream,
+                rx,
+                Arc::new(AtomicBool::new(true)),
+                format,
+                Arc::new(ChunkBufferPool::new()),
+            )
+        });
+        tx.send(lit_chunk(pps, format)).unwrap();
+        while log.lock().unwrap().is_empty() {
+            thread::yield_now();
+        }
+        end(tx, &log);
+        worker.join().unwrap();
+        let sent = log.lock().unwrap().clone();
+        sent
+    }
+
+    fn dark_time(sent: &[Sent]) -> Duration {
+        let [Sent::Lit, dark @ .., Sent::Closed] = sent else {
+            panic!("expected lit, dark, close: {sent:?}");
+        };
+        dark.iter()
+            .map(|s| match s {
+                Sent::Dark(time) => *time,
+                other => panic!("{other:?} in the dark tail"),
+            })
+            .sum()
+    }
+
+    /// The dark tail has the same length at every rate and in every format,
+    /// also at rates where 20 points would last for seconds.
+    #[test]
+    fn dark_tail_length_does_not_depend_on_rate_or_format() {
+        for format in [
             PointFormat::Xyrgbi,
-        ));
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue.front().unwrap().points.len(), 10);
+            PointFormat::XyrgbHighRes,
+            PointFormat::Extended,
+        ] {
+            for pps in [1, 1_000, 30_000, 100_000] {
+                let sent = run_lit_then(pps, format, true, true, |tx, _| drop(tx));
+                let dark = dark_time(&sent);
+                assert!(
+                    dark >= DARK_TAIL && dark <= DARK_TAIL + DARK_CHUNK,
+                    "{format:?} at {pps} pps: {dark:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dark_tail_without_acknowledgment_is_longer_but_bounded() {
+        for send_ok in [true, false] {
+            let sent = run_lit_then(30_000, PointFormat::Xyrgbi, false, send_ok, |tx, _| {
+                drop(tx)
+            });
+            let dark = dark_time(&sent);
+            assert!(
+                dark >= DARK_TAIL_MAX && dark <= DARK_TAIL_MAX + DARK_CHUNK,
+                "send_ok={send_ok}: {dark:?}"
+            );
+        }
+    }
+
+    /// Outputs that are stopped together and then disconnected one by one must
+    /// not each wait for a dead receiver again.
+    #[test]
+    fn disconnect_after_an_unanswered_stop_does_not_start_over() {
+        let mut before = 0;
+        let sent = run_lit_then(30_000, PointFormat::Xyrgbi, false, true, |tx, log| {
+            tx.send(WorkerCommand::Stop).unwrap();
+            let played = |log: &std::sync::Mutex<Vec<Sent>>| {
+                DARK_CHUNK * (log.lock().unwrap().len() as u32 - 1)
+            };
+            while played(log) < DARK_TAIL_MAX {
+                thread::sleep(DARK_CHUNK);
+            }
+            before = log.lock().unwrap().len();
+            tx.send(WorkerCommand::Shutdown).unwrap();
+        });
+        let after = DARK_CHUNK * (sent.len() - before) as u32;
+        assert!(after < DARK_TAIL_MAX / 2, "played {after:?} more");
+    }
+
+    #[test]
+    fn stop_gives_up_on_a_receiver_that_never_answers() {
+        let mut keep = None;
+        let sent = run_lit_then(30_000, PointFormat::Xyrgbi, false, true, |tx, _| {
+            tx.send(WorkerCommand::Stop).unwrap();
+            keep = Some(tx);
+        });
+        let dark = dark_time(&sent);
+        assert!(
+            dark >= DARK_GIVE_UP && dark <= DARK_GIVE_UP + DARK_CHUNK,
+            "{dark:?}"
+        );
+    }
+
+    #[test]
+    fn closing_without_output_sends_no_points() {
+        let format = PointFormat::Xyrgbi;
+        assert_eq!(
+            run_worker(vec![WorkerCommand::Shutdown], format, true, true),
+            [Sent::Closed]
+        );
+        let commands = vec![WorkerCommand::Stop, WorkerCommand::Shutdown];
+        assert_eq!(run_worker(commands, format, true, true), [Sent::Closed]);
+    }
+
+    #[test]
+    fn chunks_still_queued_at_shutdown_are_not_sent() {
+        let format = PointFormat::Xyrgbi;
+        let commands = vec![lit_chunk(30_000, format), WorkerCommand::Shutdown];
+        assert_eq!(run_worker(commands, format, true, true), [Sent::Closed]);
     }
 
     #[test]

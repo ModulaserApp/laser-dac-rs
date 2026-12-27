@@ -721,6 +721,27 @@ impl Stream {
         Ok(ack)
     }
 
+    /// Write a frame whose first datagram requests an acknowledgment, without
+    /// waiting for it. Returns the sequence number the acknowledgment carries;
+    /// pass it to [`recv_acknowledge_of`](Self::recv_acknowledge_of).
+    pub(crate) fn write_frame_requesting_ack<P: Point>(&mut self, points: &[P]) -> Result<u16> {
+        if points.is_empty() {
+            return Err(CommunicationError::Protocol(ProtocolError::BufferTooSmall));
+        }
+
+        let mut padded = Vec::new();
+        let points = self.prepare_points(points, &mut padded)?;
+
+        if self.frame_mode == FrameMode::Frame {
+            return self.write_frame_fragmented(points, IDNCMD_RT_CNLMSG_ACKREQ);
+        }
+
+        let (ack_seq, points_sent) =
+            self.build_and_send_first_packet(points, IDNCMD_RT_CNLMSG_ACKREQ)?;
+        self.write_frame_continuation(&points[points_sent..])?;
+        Ok(ack_seq)
+    }
+
     /// Validate inputs, pad points if needed, and update pre-frame state.
     ///
     /// The caller must declare `padded` as an uninitialized `Vec<P>` and pass
@@ -918,6 +939,19 @@ impl Stream {
         }
 
         Ok(ack)
+    }
+
+    /// Receive the next acknowledgment for any of the packets `seqs`, and return
+    /// that packet's sequence number.
+    pub(crate) fn recv_acknowledge_of(&mut self, seqs: &[u16], timeout: Duration) -> Result<u16> {
+        let len = self.recv_matching(timeout, IDNCMD_RT_ACKNOWLEDGE, |seq| seqs.contains(&seq))?;
+        let mut cursor = &self.recv_buffer[..len];
+        let header: PacketHeader = cursor.read_bytes()?;
+        let ack: AcknowledgeResponse = self.parse_response(len)?;
+        match ResponseError::from_ack_code(ack.result_code) {
+            Some(error) => Err(CommunicationError::Response(error)),
+            None => Ok(header.sequence),
+        }
     }
 
     /// Send a ping request and measure round-trip time (spec section 3.1).
@@ -1167,7 +1201,7 @@ impl Stream {
         expected_cmd: u8,
         expected_seq: u16,
     ) -> Result<PacketHeader> {
-        let len = self.recv_matching(timeout, expected_cmd, expected_seq)?;
+        let len = self.recv_matching(timeout, expected_cmd, |seq| seq == expected_seq)?;
         let mut cursor = &self.recv_buffer[..len];
         let header: PacketHeader = cursor.read_bytes()?;
         Ok(header)
@@ -1180,8 +1214,12 @@ impl Stream {
         expected_cmd: u8,
         expected_seq: u16,
     ) -> Result<T> {
-        let len = self.recv_matching(timeout, expected_cmd, expected_seq)?;
+        let len = self.recv_matching(timeout, expected_cmd, |seq| seq == expected_seq)?;
+        self.parse_response(len)
+    }
 
+    /// Parse the body of the response in the first `len` bytes of `recv_buffer`.
+    fn parse_response<T: ReadFromBytes + SizeBytes>(&self, len: usize) -> Result<T> {
         if len < PacketHeader::SIZE_BYTES + T::SIZE_BYTES {
             return Err(CommunicationError::Protocol(ProtocolError::BufferTooSmall));
         }
@@ -1192,7 +1230,7 @@ impl Stream {
         Ok(response)
     }
 
-    /// Receive datagrams until one matches `expected_cmd` + `expected_seq`,
+    /// Receive datagrams until one matches `expected_cmd` and `accept_seq`,
     /// discarding stale or non-matching datagrams, until the deadline.
     ///
     /// Because responses arrive on the same socket that carries the outgoing
@@ -1204,7 +1242,7 @@ impl Stream {
         &mut self,
         timeout: Duration,
         expected_cmd: u8,
-        expected_seq: u16,
+        accept_seq: impl Fn(u16) -> bool,
     ) -> Result<usize> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1225,14 +1263,13 @@ impl Stream {
                 Err(_) => continue,
             };
 
-            if header.command != expected_cmd || header.sequence != expected_seq {
+            if header.command != expected_cmd || !accept_seq(header.sequence) {
                 trace!(
                     "IDN stream: discarding non-matching datagram (cmd=0x{:02x} seq={}, \
-                     want cmd=0x{:02x} seq={})",
+                     want cmd=0x{:02x})",
                     header.command,
                     header.sequence,
                     expected_cmd,
-                    expected_seq,
                 );
                 continue;
             }
