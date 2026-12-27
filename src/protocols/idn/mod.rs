@@ -279,18 +279,15 @@ impl ServerScanner {
                 }
             }
 
-            let now = Instant::now();
-            match search.step(now) {
-                Step::Done(server) => break server,
+            match search.step(Instant::now()) {
+                Step::Done => break None,
                 Step::Send { scan, service_maps } => {
                     if scan {
                         let _ = self.send_scan(address);
                     }
-                    for (unit_id, addr) in service_maps {
-                        // One that could not be sent counts as unanswered.
-                        let (sequence, _) = self.request_service_map(addr);
-                        search.requested(now, unit_id, addr, sequence);
-                    }
+                    // A request that could not be sent counts as unanswered.
+                    let send = |addr| self.request_service_map(addr).0;
+                    search.ask(service_maps, send, Instant::now);
                 }
             }
             std::thread::sleep(Duration::from_millis(5));

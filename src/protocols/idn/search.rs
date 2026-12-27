@@ -31,11 +31,11 @@ pub(super) enum Step {
     Send {
         /// Repeat the scan request, in case the last one was lost.
         scan: bool,
-        /// Servers to ask for their service map. Report each request with
-        /// [`Search::requested`].
+        /// Servers to ask for their service map, with [`Search::ask`].
         service_maps: Vec<(UnitId, SocketAddr)>,
     },
-    Done(Option<ServerInfo>),
+    /// The server was not found.
+    Done,
 }
 
 /// A search for one server, meant to find whatever a full scan would.
@@ -56,9 +56,14 @@ pub(super) enum Step {
 /// - Servers that announce themselves after the window has closed are ignored, as
 ///   in a full scan.
 ///
-/// So the search ends at most `SERVICEMAP_TIMEOUT * (SERVICEMAP_ATTEMPTS + 1)`,
-/// 1.6 s, after its window closes, whatever the network sends: the time for a
-/// request that was open at that moment and for the ones after it.
+/// One thing it leaves to the full scan: an incomplete map that was asked for
+/// before the window closed, from a server that is silent after that. It could
+/// name a service that has moved since, and no server is better than a wrong one.
+///
+/// The search ends at most `SERVICEMAP_TIMEOUT * (SERVICEMAP_ATTEMPTS + 1)`, 1.6 s,
+/// after its window closes, whatever the network sends, plus what the machine
+/// itself is late. That is the time for a request that was open at that moment and
+/// for the ones after it.
 pub(super) struct Search<C, F> {
     /// Judges a server by its scan response, before its services are known.
     candidate: C,
@@ -139,9 +144,7 @@ where
     pub(super) fn step(&mut self, now: Instant) -> Step {
         self.closed = now >= self.close;
         if self.closed && self.candidates().all(|s| self.is_through(&s.unit_id, now)) {
-            // A server that sent an incomplete map and has been silent since.
-            let last_resort = self.candidates().find(|s| (self.found)(s)).cloned();
-            return Step::Done(last_resort);
+            return Step::Done;
         }
 
         let scan = !self.closed
@@ -158,25 +161,31 @@ where
         Step::Send { scan, service_maps }
     }
 
-    pub(super) fn requested(
+    /// Send the service-map requests of a step. `send` returns the sequence
+    /// number it used. `clock` is read after each request has gone out, so that a
+    /// slow or interrupted send does not eat into the time for its answer.
+    pub(super) fn ask(
         &mut self,
-        now: Instant,
-        unit_id: UnitId,
-        address: SocketAddr,
-        sequence: u16,
+        service_maps: Vec<(UnitId, SocketAddr)>,
+        mut send: impl FnMut(SocketAddr) -> u16,
+        clock: impl Fn() -> Instant,
     ) {
-        let asked = self.asked.entry(unit_id).or_insert(Asked {
-            last: now,
-            after_close: 0,
-        });
-        asked.last = now;
-        asked.after_close += u32::from(now >= self.close);
-        self.unanswered.push(ServiceMapRequest {
-            unit_id,
-            address,
-            sequence,
-            sent: now,
-        });
+        for (unit_id, address) in service_maps {
+            let sequence = send(address);
+            let sent = clock();
+            let asked = self.asked.entry(unit_id).or_insert(Asked {
+                last: sent,
+                after_close: 0,
+            });
+            asked.last = sent;
+            asked.after_close += u32::from(sent >= self.close);
+            self.unanswered.push(ServiceMapRequest {
+                unit_id,
+                address,
+                sequence,
+                sent,
+            });
+        }
     }
 
     fn candidates(&self) -> impl Iterator<Item = &ServerInfo> {
