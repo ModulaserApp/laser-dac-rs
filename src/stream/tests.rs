@@ -3241,3 +3241,104 @@ fn stream_reconnects_through_run_driver_path() {
         "stats must report exactly one reconnect after run() returns"
     );
 }
+
+/// Refuses every write with an error and logs what is done to it.
+struct RefusingBackend {
+    caps: DacCapabilities,
+    disconnected: bool,
+    connected: bool,
+    events: Arc<Mutex<Vec<&'static str>>>,
+    estimator: SoftwareDecayEstimator,
+}
+
+impl DacBackend for RefusingBackend {
+    fn dac_type(&self) -> DacType {
+        DacType::Custom("Refusing".into())
+    }
+    fn caps(&self) -> &DacCapabilities {
+        &self.caps
+    }
+    fn connect(&mut self) -> Result<()> {
+        self.connected = true;
+        Ok(())
+    }
+    fn disconnect(&mut self) -> Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn stop(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn set_shutter(&mut self, open: bool) -> Result<()> {
+        let event = if open { "open" } else { "close" };
+        self.events.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+impl FifoBackend for RefusingBackend {
+    fn try_write_points(&mut self, _: u32, _: &[LaserPoint]) -> Result<WriteOutcome> {
+        Err(if self.disconnected {
+            Error::disconnected("gone")
+        } else {
+            Error::backend(std::io::Error::other("broken"))
+        })
+    }
+    fn estimator(&self) -> &dyn BufferEstimator {
+        &self.estimator
+    }
+}
+
+/// The application may disarm and then block in its error callback, so a
+/// backend that is still open by then stays open.
+#[test]
+fn a_lost_backend_goes_dark_before_the_application_hears_of_it() {
+    for output_model in [
+        OutputModel::NetworkFifo,
+        OutputModel::UdpTimed,
+        OutputModel::BlockingFifo,
+    ] {
+        for disconnected in [true, false] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let caps = DacCapabilities {
+                pps_min: 1_000,
+                pps_max: 100_000,
+                max_points_per_chunk: 1_000,
+                output_model: output_model.clone(),
+            };
+            let backend = RefusingBackend {
+                caps: caps.clone(),
+                disconnected,
+                connected: false,
+                events: events.clone(),
+                estimator: SoftwareDecayEstimator::new(),
+            };
+            let kind = DacType::Custom("Refusing".into());
+            let dac = Dac::new(
+                DacInfo::new("refusing:1", "Refusing", kind, caps),
+                BackendKind::fifo(Box::new(backend)).unwrap(),
+            );
+            let (stream, _) = dac.start_stream(StreamConfig::new(30_000)).unwrap();
+            stream.control().arm().unwrap();
+            events.lock().unwrap().clear();
+            let reported = events.clone();
+            let exit = stream
+                .run(
+                    |req, _| ChunkResult::Filled(req.target_points),
+                    move |_| reported.lock().unwrap().push("error"),
+                )
+                .unwrap();
+
+            assert_eq!(exit, SessionExit::Disconnected);
+            let events = events.lock().unwrap();
+            assert!(
+                events.starts_with(&["open", "close"]),
+                "{output_model:?}, disconnected {disconnected}: {events:?}"
+            );
+            assert!(events.contains(&"error"));
+        }
+    }
+}

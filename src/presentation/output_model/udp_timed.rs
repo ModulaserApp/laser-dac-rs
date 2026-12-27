@@ -151,15 +151,11 @@ impl OutputModelAdapter for UdpTimedAdapter {
             Err(e) if e.is_stopped() => {
                 return StepOutcome::Stopped;
             }
-            Err(e) if e.is_disconnected() => {
-                (ctx.error_sink)(e);
-                return StepOutcome::Disconnected;
-            }
+            Err(e) if e.is_disconnected() => return super::report_loss(ctx, e),
             Err(e) => {
                 log::warn!("write error, disconnecting backend: {e}");
-                let _ = ctx.backend.disconnect();
-                (ctx.error_sink)(e);
-                return StepOutcome::Disconnected;
+                ctx.backend.abandon();
+                return super::report_loss(ctx, e);
             }
         }
         StepOutcome::Continue

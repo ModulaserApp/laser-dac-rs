@@ -125,7 +125,7 @@ impl UsbFrameSwapAdapter {
     /// device may still answer), then disconnect so reconnect engages.
     fn disconnect_stalled(&mut self, ctx: &mut LoopCtx<'_>, err: Error) -> StepOutcome {
         log::warn!("frame-swap device stalled, treating as disconnect: {err}");
-        ctx.backend.close_and_disconnect();
+        ctx.backend.abandon();
         *ctx.shutter_open = super::ShutterState::Unknown;
         self.write_pending = false;
         self.transient_retries = 0;
@@ -215,10 +215,7 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
             Err(e) if e.is_stopped() => {
                 return StepOutcome::Stopped;
             }
-            Err(e) if e.is_disconnected() => {
-                (ctx.error_sink)(e);
-                return StepOutcome::Disconnected;
-            }
+            Err(e) if e.is_disconnected() => return super::report_loss(ctx, e),
             Err(e) => {
                 // Transient (non-disconnect) write error: retry the cached frame
                 // a few times before tearing down the connection. `write_pending`
@@ -237,9 +234,8 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
                     );
                     self.transient_retries = 0;
                     self.write_pending = false;
-                    let _ = ctx.backend.disconnect();
-                    (ctx.error_sink)(e);
-                    return StepOutcome::Disconnected;
+                    ctx.backend.abandon();
+                    return super::report_loss(ctx, e);
                 }
             }
         }
