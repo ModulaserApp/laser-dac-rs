@@ -73,11 +73,11 @@ pub trait DacBackend: Send + 'static {
     /// Give up on a connection that failed, unlike an orderly
     /// [`disconnect`](Self::disconnect).
     ///
-    /// A session calls this when it is the one that gives up: a write stalled,
-    /// failed with anything but [`Error::Disconnected`], or the device buffer
-    /// could not be reset. It does not when the backend itself knows that the
-    /// connection is gone, because it returned [`Error::Disconnected`] or is no
-    /// longer [connected](Self::is_connected). It then only closes the shutter.
+    /// A session calls this when a write stalled or failed, and always when the
+    /// device buffer could not be reset. The exception is a write that returned
+    /// [`Error::Disconnected`]: the backend then knows that the connection is
+    /// gone, as it does when it is no longer [connected](Self::is_connected),
+    /// and the session only closes the shutter.
     ///
     /// A backend whose device can only be told to go dark over that connection
     /// may keep trying to until it is disconnected or dropped. By default this

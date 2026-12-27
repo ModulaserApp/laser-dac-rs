@@ -22,7 +22,8 @@ const IDENTIFY_WAIT: Duration = Duration::from_millis(30);
 /// Returns when the transport is shut down, after a last "off".
 ///
 /// `another` tells whether a device with another serial number was the last to
-/// answer. Such a device is left alone until ours is known to be back.
+/// answer. Such a device is left alone until ours is known to be back. The
+/// price: if ours comes back without a readable serial number, it is not told.
 pub(super) fn keep_dark(
     device: &AddressedDevice,
     commands: &Receiver<PriorityCommand>,
@@ -104,13 +105,24 @@ mod tests {
     const OURS: Option<[u8; 6]> = Some([1, 2, 3, 4, 5, 6]);
     const ANOTHER: Option<[u8; 6]> = Some([9, 9, 9, 9, 9, 9]);
     const NO_SERIAL: Option<[u8; 6]> = Some([0; 6]);
-    const LOST_PACKET: Option<[u8; 6]> = None;
+    const NO_ANSWER: Option<[u8; 6]> = None;
 
-    /// Play a device that answers one question after the other with these
-    /// serial numbers, and end the transport at the last question. Returns how
-    /// often it was told to go dark after each question.
-    fn offs_after_each_question(answers: &[Option<[u8; 6]>]) -> Vec<usize> {
+    /// Play the device at the other end of `keep_dark`. For each question,
+    /// `next` gets how often the device was told to go dark after each earlier
+    /// one, and decides on the serial number to answer with and on whether to
+    /// end the transport. Later questions get no answer. Returns the counts
+    /// for all questions.
+    ///
+    /// Tests must not count on how many questions there are, nor on an answer
+    /// being in time for its own question: a busy machine changes both.
+    fn play_device(
+        another: bool,
+        mut next: impl FnMut(&[usize]) -> (Option<[u8; 6]>, bool),
+    ) -> Vec<usize> {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let addr = socket.local_addr().unwrap();
         let mut status = LaserCubeNetworkStatus::minimal(Ipv4Addr::LOCALHOST.into());
         status.serial_number = "010203040506".into();
@@ -122,27 +134,26 @@ mod tests {
             data_port: addr.port(),
         };
         let (commands, rx) = mpsc::channel();
-        let transport = thread::spawn(move || keep_dark(&device, &rx, false));
+        let transport = thread::spawn(move || keep_dark(&device, &rx, another));
 
-        let mut offs = Vec::new();
+        let mut offs: Vec<usize> = Vec::new();
         let mut packet = [0u8; 64];
-        let count = |packet: &[u8], offs: &mut Vec<usize>| {
-            assert_eq!(packet, [CMD_SET_OUTPUT, 0]);
-            *offs.last_mut().unwrap() += 1;
-        };
-        while offs.len() < answers.len() {
-            let (len, from) = socket.recv_from(&mut packet).unwrap();
-            if packet[..len] != [CMD_GET_FULL_INFO] {
-                count(&packet[..len], &mut offs);
+        let mut ended = false;
+        while !ended {
+            assert!(offs.len() < 40, "no end in sight: {offs:?}");
+            let (len, from) = socket.recv_from(&mut packet).expect("a question");
+            if count_off(&packet[..len], &mut offs) {
                 continue;
             }
-            if let Some(serial) = answers[offs.len()] {
+            let (serial, end) = next(&offs);
+            if let Some(serial) = serial {
                 let mut info = [0u8; 64];
                 info[0] = CMD_GET_FULL_INFO;
                 info[26..32].copy_from_slice(&serial);
                 socket.send_to(&info, from).unwrap();
             }
             offs.push(0);
+            ended = end;
         }
         commands
             .send(PriorityCommand::Shutdown { generation: 1 })
@@ -150,35 +161,60 @@ mod tests {
         transport.join().unwrap();
         socket.set_nonblocking(true).unwrap();
         while let Ok(len) = socket.recv(&mut packet) {
-            count(&packet[..len], &mut offs);
+            if !count_off(&packet[..len], &mut offs) {
+                offs.push(0);
+            }
         }
         offs
     }
 
-    // The first question is never checked: on a busy machine the answer may
-    // come too late for it, and then the device is told to go dark once.
+    /// Returns false for a question. There is nothing else.
+    fn count_off(packet: &[u8], offs: &mut [usize]) -> bool {
+        if packet == [CMD_GET_FULL_INFO] {
+            return false;
+        }
+        assert_eq!(packet, [CMD_SET_OUTPUT, 0]);
+        *offs.last_mut().expect("a question comes first") += 1;
+        true
+    }
 
     #[test]
-    fn a_recognised_stranger_is_left_alone_without_new_answers_and_at_the_end() {
-        let offs = offs_after_each_question(&[ANOTHER, LOST_PACKET, LOST_PACKET]);
-        assert_eq!(offs[1..], [0, 0]);
+    fn a_stranger_is_left_alone_once_recognised_also_without_answers_and_at_the_end() {
+        let mut recognised_at = None;
+        let offs = play_device(false, |offs| {
+            if recognised_at.is_none() && offs.last() == Some(&0) {
+                recognised_at = Some(offs.len());
+            }
+            match recognised_at {
+                None => (ANOTHER, false),
+                Some(at) => (NO_ANSWER, offs.len() > at),
+            }
+        });
+        let after = &offs[recognised_at.unwrap()..];
+        assert!(after.iter().all(|&n| n == 0), "{offs:?}");
+    }
+
+    #[test]
+    fn a_stranger_the_worker_has_seen_is_left_alone_from_the_start() {
+        let offs = play_device(true, |offs| (NO_ANSWER, offs.len() == 1));
+        assert!(offs.iter().all(|&n| n == 0), "{offs:?}");
     }
 
     #[test]
     fn an_answer_without_a_serial_does_not_clear_a_stranger() {
-        let offs = offs_after_each_question(&[ANOTHER, NO_SERIAL, LOST_PACKET]);
-        assert_eq!(offs[1..], [0, 0]);
+        let offs = play_device(true, |offs| (NO_SERIAL, offs.len() == 2));
+        assert!(offs.iter().all(|&n| n == 0), "{offs:?}");
     }
 
     #[test]
     fn our_device_is_told_again_once_it_is_back() {
-        let offs = offs_after_each_question(&[ANOTHER, OURS, LOST_PACKET]);
-        assert_eq!(offs[2], 2);
+        let offs = play_device(true, |offs| (OURS, offs.last() == Some(&2)));
+        assert_eq!(offs.last(), Some(&2), "{offs:?}");
     }
 
     #[test]
     fn a_device_that_never_answers_is_told_until_the_end() {
-        let offs = offs_after_each_question(&[LOST_PACKET, LOST_PACKET]);
-        assert_eq!(offs, [2, 2]);
+        let offs = play_device(false, |offs| (NO_ANSWER, offs.len() == 1));
+        assert!(offs.iter().all(|&n| n == 2), "{offs:?}");
     }
 }

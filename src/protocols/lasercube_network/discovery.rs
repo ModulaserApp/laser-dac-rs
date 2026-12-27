@@ -525,25 +525,32 @@ mod tests {
     #[test]
     fn repeated_answers_do_not_keep_a_scan_going() {
         let main = UdpSocket::bind("127.0.0.1:0").unwrap();
-        main.set_read_timeout(Some(Duration::from_millis(100)))
+        // So long that only the deadline can end the scan in time.
+        main.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let target = main.local_addr().unwrap();
-        let flood = std::thread::spawn(move || {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let repeater = std::thread::spawn(move || {
             let device = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(3) {
+            // The limit only matters if the scan does not end.
+            for _ in 0..4_000 {
                 let _ = device.send_to(&full_info_packet("Repeater", 1), target);
-                std::thread::sleep(Duration::from_millis(5));
+                if stopped.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    break;
+                }
             }
         });
         let mut discovery = DiscoverDacs::for_test(main);
-        discovery.set_deadline(Instant::now() + Duration::from_millis(300));
+        discovery.set_deadline(Instant::now() + Duration::from_secs(60));
         assert!(discovery.next_device().is_ok());
-        let start = Instant::now();
-        let second = discovery.next_device().unwrap_err();
-        assert_eq!(second.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(2));
-        flood.join().unwrap();
+
+        discovery.set_deadline(Instant::now() + Duration::from_millis(200));
+        let ended_by = discovery.next_device().unwrap_err().kind();
+
+        let repeating = stop.send(()).is_ok();
+        repeater.join().unwrap();
+        assert!(repeating, "the scan outlasted the device");
+        assert_eq!(ended_by, io::ErrorKind::TimedOut);
     }
 
     /// Build a valid 64-byte full-info response advertising `model` and the

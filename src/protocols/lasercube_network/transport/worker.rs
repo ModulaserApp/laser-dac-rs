@@ -219,7 +219,11 @@ impl<S: DatagramSocket> TransportWorker<S> {
             let state = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
             super::super::clamp_point_rate(&state.status, point_rate)
         };
-        send_repeated(&self.cmd_socket, &command::set_rate(point_rate))?;
+        let mut sent = Err(io::ErrorKind::NotConnected.into());
+        self.state.if_usable(|| {
+            sent = send_repeated(&self.cmd_socket, &command::set_rate(point_rate));
+        });
+        sent?;
         self.current_rate = point_rate;
         let mut state = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
         state.point_rate = point_rate;
@@ -437,7 +441,8 @@ impl<S: DatagramSocket> TransportWorker<S> {
 
     /// Attempt to send a single packet. Returns `true` if a packet was sent and
     /// the caller should keep topping up the device buffer this wake, `false` if
-    /// it should stop (paced, waiting for buffer room, or a send error).
+    /// it should stop (paced, waiting for buffer room, a send error, or a lost
+    /// connection).
     fn send_one_packet(&mut self, now: Instant) -> bool {
         let (budget, free_estimate, buffer_total, remote_buffer_cutoff, full_packet) = {
             let state = self.state.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -481,15 +486,20 @@ impl<S: DatagramSocket> TransportWorker<S> {
             return false;
         }
 
-        if encode_sample_packet(
+        let encoded = encode_sample_packet(
             self.packet_sequence,
             self.transfer_sequence,
             &self.packet_buffer,
             &mut self.send_buffer,
-        )
-        .and_then(|_| self.data_socket.send(&self.send_buffer).map(|_| ()))
-        .is_ok()
-        {
+        );
+        let mut delivered = false;
+        let usable = self.state.if_usable(|| {
+            delivered = encoded.is_ok() && self.data_socket.send(&self.send_buffer).is_ok();
+        });
+        if !usable {
+            return false;
+        }
+        if delivered {
             let sent = self.packet_buffer.len();
             self.packet_send_times[self.packet_sequence as usize] = Some(now);
             self.packet_sample_counts[self.packet_sequence as usize] = sent as u16;
@@ -940,25 +950,12 @@ mod tests {
     }
 
     /// The scheduler can give up on the connection at any moment, so also when
-    /// the worker has just decided to switch the output on.
+    /// the worker has just decided to send something.
     #[test]
-    fn a_connection_cannot_get_lost_between_the_decision_and_the_on() {
-        let mut lost_first = Vec::new();
-        for path in ["queued command", "status answer"] {
-            let (mut worker, cmd_socket, _data_socket) = fake_worker();
-            let state = worker.state.clone();
-            let lost_before_on = Arc::new(Mutex::new(false));
-            let lost = lost_before_on.clone();
-            cmd_socket.on_packet(move |packet| {
-                // Only possible while the worker does not hold the state.
-                let free = state.inner.try_lock().is_ok();
-                if packet == [0x80, 0x01] && free {
-                    state.mark_disconnected();
-                    *lost.lock().unwrap() = true;
-                }
-            });
-
-            if path == "queued command" {
+    fn only_questions_and_off_can_follow_a_loss() {
+        type Send = fn(&mut TransportWorker<FakeSocket>, &FakeSocket);
+        let sends: [(&str, Send); 4] = [
+            ("queued on", |worker, _| {
                 let (priority_tx, priority_rx) = mpsc::channel();
                 priority_tx
                     .send(PriorityCommand::SetOutput {
@@ -967,21 +964,68 @@ mod tests {
                     })
                     .unwrap();
                 worker.process_priority_commands(&priority_rx);
-            } else {
+            }),
+            ("on after a status answer", |worker, cmd_socket| {
                 worker.output_enabled = true;
                 cmd_socket.push_recv(full_info_bytes(false, false));
                 worker.drain_acks(Instant::now());
+            }),
+            ("points", |worker, _| {
+                queue_blank_points(worker, 240);
+                worker.try_send_due_packet(Instant::now());
+            }),
+            ("point rate", |worker, _| {
+                let _ = worker.set_rate(10_000);
+            }),
+        ];
+        let mut lost_first = Vec::new();
+        for (what, send) in sends {
+            let (mut worker, cmd_socket, data_socket) = fake_worker();
+            let followed_a_loss = Arc::new(Mutex::new(false));
+            for socket in [&cmd_socket, &data_socket] {
+                let (state, followed) = (worker.state.clone(), followed_a_loss.clone());
+                socket.on_packet(move |packet| {
+                    // Only possible while the worker does not hold the state.
+                    let free = state.inner.try_lock().is_ok();
+                    let harmless = packet[0] == CMD_GET_FULL_INFO || packet == [0x80, 0x00];
+                    if free && !harmless {
+                        state.mark_disconnected();
+                        *followed.lock().unwrap() = true;
+                    }
+                });
             }
 
-            assert!(cmd_socket.sent_packets().contains(&vec![0x80, 0x01]));
-            if *lost_before_on.lock().unwrap() {
-                lost_first.push(path);
+            send(&mut worker, &cmd_socket);
+
+            let sent = [cmd_socket.sent_packets(), data_socket.sent_packets()].concat();
+            assert!(!sent.is_empty(), "{what}: nothing was sent");
+            if *followed_a_loss.lock().unwrap() {
+                lost_first.push(what);
             }
         }
         assert!(
             lost_first.is_empty(),
-            "sent \"on\" over a lost connection: {lost_first:?}"
+            "sent over a lost connection: {lost_first:?}"
         );
+    }
+
+    #[test]
+    fn a_lost_connection_sends_no_points_and_no_rate() {
+        let (mut worker, cmd_socket, data_socket) = fake_worker();
+        queue_blank_points(&mut worker, 240);
+        worker.state.mark_disconnected();
+
+        worker.try_send_due_packet(Instant::now());
+        assert!(!worker.queue.is_empty(), "went on after the first packet");
+        assert!(worker.set_rate(10_000).is_err());
+
+        assert!(data_socket.sent_packets().is_empty());
+        assert!(cmd_socket.sent_packets().is_empty());
+    }
+
+    fn queue_blank_points(worker: &mut TransportWorker<FakeSocket>, count: usize) {
+        worker.state.reserve_host_points(count).unwrap().commit();
+        worker.queue.extend(vec![Point::blank(); count]);
     }
 
     #[test]
@@ -991,8 +1035,7 @@ mod tests {
         worker.device.cmd_port = newcomer.local_addr().unwrap().port();
         worker.device.status.serial_number = "010203040506".into();
         worker.output_enabled = true;
-        worker.state.reserve_host_points(80).unwrap().commit();
-        worker.queue.extend(vec![Point::blank(); 80]);
+        queue_blank_points(&mut worker, 80);
         let mut answer = full_info_bytes(false, false);
         answer[26] = 0xAA;
         cmd_socket.push_recv(answer);
