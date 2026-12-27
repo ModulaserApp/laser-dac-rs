@@ -379,7 +379,7 @@ impl FrameSession {
     // =========================================================================
 
     fn run_loop(
-        mut backend: BackendKind,
+        backend: BackendKind,
         config: FrameSessionConfig,
         control: SessionControl,
         control_rx: mpsc::Receiver<ControlMsg>,
@@ -430,7 +430,10 @@ impl FrameSession {
         let expected_output_model = backend.caps().output_model.clone();
         let validator = Self::reconnect_validator(reconnect_policy.as_ref(), expected_output_model);
         if !backend.is_connected() {
-            backend.connect()?;
+            // The connection was lost before this thread took over. An arm from
+            // before was for that connection and must not light the next one.
+            // The driver reports the loss and reconnects as after any other.
+            let _ = control.disarm();
         }
 
         let target_buffer = target_buffer_for_backend(&backend);
