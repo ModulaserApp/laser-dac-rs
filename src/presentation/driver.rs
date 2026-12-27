@@ -390,12 +390,18 @@ impl Default for LoopState {
 
 /// Replace a lost backend. `cause` is the error that ended the connection; it
 /// is passed to the user's `on_disconnect` callback.
+///
+/// The lost backend is closed before any application code runs, because a
+/// disarm cannot reach it any more. It lives on until it is replaced or the
+/// session ends, so that it can keep telling its device to go dark.
 fn reconnect(
     inputs: &mut DriverInputs,
     adapter: &mut dyn OutputModelAdapter,
     state: &mut LoopState,
     cause: Error,
 ) -> std::result::Result<(), SessionExit> {
+    let _ = inputs.backend.set_shutter(false);
+
     let expected_frame_swap = inputs.source.is_frame();
     let DriverInputs {
         backend,
@@ -528,7 +534,7 @@ fn handle_shutter_transition(
             if let Err(e) = backend.reset_device_buffer() {
                 log::error!("reset_device_buffer on arm failed; disconnecting safely: {e}");
                 command_close(backend, shutter_state, true);
-                let _ = backend.disconnect();
+                backend.abandon();
                 return TransitionOutcome::Disconnected(e);
             }
             *handled_state = desired;
@@ -924,6 +930,51 @@ mod lifecycle_tests {
         assert_eq!(
             *new_backend_events.lock().unwrap(),
             vec!["close", "close", "disconnect"]
+        );
+    }
+
+    #[test]
+    fn lost_backend_is_closed_before_the_callback_and_the_first_attempt() {
+        let (backend, source, control, events) = harness(vec![]);
+        let (attempts, callback) = (events.clone(), events.clone());
+        let target = ReconnectTarget {
+            device_id: "gone:1".into(),
+            discovery_factory: Some(Box::new(move || {
+                attempts.lock().unwrap().push("attempt");
+                DacDiscovery::new(EnabledDacTypes::none())
+            })),
+        };
+        let config = ReconnectConfig::new()
+            .max_retries(1)
+            .on_disconnect(move |_| callback.lock().unwrap().push("callback"));
+        let policy = ReconnectPolicy::new(config, target);
+        let (_control_tx, control_rx) = mpsc::channel();
+        let mut inputs = DriverInputs {
+            backend,
+            source,
+            control,
+            control_rx,
+            metrics: crate::presentation::FrameSessionMetrics::new(true),
+            reconnect_policy: Some(policy),
+            validator: Box::new(|_, _, _| Ok(())),
+            error_sink: Box::new(|_| {}),
+            target_buffer: Duration::ZERO,
+            drain_timeout: Duration::ZERO,
+            pending_frame: None,
+            clock: DriverInputs::system_clock(),
+        };
+
+        let result = reconnect(
+            &mut inputs,
+            &mut Adapter,
+            &mut LoopState::default(),
+            Error::disconnected("test"),
+        );
+
+        assert_eq!(result, Err(SessionExit::Disconnected));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["close", "callback", "attempt"]
         );
     }
 

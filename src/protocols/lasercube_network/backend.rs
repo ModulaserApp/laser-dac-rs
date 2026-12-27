@@ -67,6 +67,14 @@ impl DacBackend for LaserCubeNetworkBackend {
         Ok(())
     }
 
+    /// Keeps the transport: its worker goes on telling the device to go dark
+    /// until this backend connects again, is disconnected or is dropped.
+    fn abandon(&mut self) {
+        if let Some(transport) = &self.transport {
+            transport.state().mark_disconnected();
+        }
+    }
+
     fn is_connected(&self) -> bool {
         self.transport.as_ref().is_some_and(|t| t.is_usable())
     }
@@ -482,3 +490,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod loss_tests;

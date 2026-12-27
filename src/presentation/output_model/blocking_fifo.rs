@@ -137,10 +137,9 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 self.has_retain = false;
                 if !e.is_disconnected() {
                     log::warn!("write error, disconnecting backend: {e}");
-                    let _ = ctx.backend.disconnect();
+                    ctx.backend.abandon();
                 }
-                (ctx.error_sink)(e);
-                return StepOutcome::Disconnected;
+                return super::report_loss(ctx, e);
             }
         }
         StepOutcome::Continue

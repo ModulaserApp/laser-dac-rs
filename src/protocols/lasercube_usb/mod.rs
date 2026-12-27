@@ -35,6 +35,10 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! Opening a stream or connecting a [`LaserCubeUsbBackend`] never switches the
+//! output on. Do that explicitly, as above or with `set_shutter(true)` on the
+//! backend.
 
 pub mod backend;
 pub mod dac;

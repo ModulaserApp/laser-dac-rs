@@ -320,6 +320,15 @@ pub(crate) trait OutputModelAdapter: Send {
     }
 }
 
+/// Report that the connection was lost. The backend goes dark first: the
+/// application's callback may disarm and then block, and neither reaches a
+/// backend that is still open.
+pub(crate) fn report_loss(ctx: &mut LoopCtx<'_>, error: Error) -> StepOutcome {
+    let _ = ctx.backend.set_shutter(false);
+    (ctx.error_sink)(error);
+    StepOutcome::Disconnected
+}
+
 /// Output a small blank chunk and close the shutter. Best-effort safety
 /// shutdown shared between drain paths.
 pub(crate) fn blank_and_close_shutter(ctx: &mut LoopCtx<'_>) {

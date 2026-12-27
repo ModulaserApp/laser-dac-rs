@@ -176,11 +176,11 @@ impl OutputModelAdapter for NetworkFifoAdapter {
                         >= WOULDBLOCK_STALL_TIMEOUT
                     {
                         log::warn!("write stalled (WouldBlock > {WOULDBLOCK_STALL_TIMEOUT:?}), treating as disconnect");
-                        let _ = ctx.backend.disconnect();
-                        (ctx.error_sink)(Error::disconnected(
-                            "write stalled: continuous WouldBlock",
-                        ));
-                        return StepOutcome::Disconnected;
+                        ctx.backend.abandon();
+                        return super::report_loss(
+                            ctx,
+                            Error::disconnected("write stalled: continuous WouldBlock"),
+                        );
                     }
                     // Inlined `sleep_and_mark_activity`: `source` is still
                     // borrowed from `ctx.source` for the next spin iteration,
@@ -189,15 +189,11 @@ impl OutputModelAdapter for NetworkFifoAdapter {
                     ctx.metrics.mark_loop_activity();
                 }
                 Err(e) if e.is_stopped() => return StepOutcome::Stopped,
-                Err(e) if e.is_disconnected() => {
-                    (ctx.error_sink)(e);
-                    return StepOutcome::Disconnected;
-                }
+                Err(e) if e.is_disconnected() => return super::report_loss(ctx, e),
                 Err(e) => {
                     log::warn!("write error, disconnecting backend: {e}");
-                    let _ = ctx.backend.disconnect();
-                    (ctx.error_sink)(e);
-                    return StepOutcome::Disconnected;
+                    ctx.backend.abandon();
+                    return super::report_loss(ctx, e);
                 }
             }
         }
