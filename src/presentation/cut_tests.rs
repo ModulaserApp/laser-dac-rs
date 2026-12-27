@@ -17,14 +17,14 @@ use crate::presentation::content_source::{
 use crate::presentation::driver;
 use crate::presentation::engine::PresentationEngine;
 use crate::presentation::output_model::{
-    LoopCtx, PreciseWait, ShutterState, StepOutcome, SystemClock,
+    for_backend, LoopCtx, OutputModelAdapter, PreciseWait, ShutterState, StepOutcome, SystemClock,
 };
 use crate::presentation::slice_pipeline::SlicePipeline;
 use crate::presentation::{
     duration_to_points, Frame, FrameSession, FrameSessionConfig, FrameSessionMetrics, OutputFilter,
     OutputFilterContext, TransitionFn, TransitionPlan,
 };
-use crate::session::SessionControl;
+use crate::session::{ControlMsg, SessionControl};
 
 const FULL: u16 = u16::MAX;
 /// Largest distance between two points of the frames and travels used here.
@@ -893,6 +893,158 @@ fn a_frame_sent_right_after_a_cut_still_cuts() {
         assert!(after.iter().all(|p| p.r == 0), "{model:?}");
         assert!(after.iter().any(|p| p.g > 0), "{model:?}");
     }
+}
+
+/// Points as they were written, each time with their rate.
+type Writes = Arc<Mutex<Vec<(u32, Vec<LaserPoint>)>>>;
+
+/// A network DAC that refuses the first write, during which the application
+/// uses the control handle. The test takes the place of the driver.
+struct RefusedOnce {
+    backend: BackendKind,
+    adapter: Box<dyn OutputModelAdapter>,
+    pipeline: SlicePipeline,
+    control: SessionControl,
+    control_rx: mpsc::Receiver<ControlMsg>,
+    /// The refused write, then the taken ones.
+    writes: Writes,
+}
+
+struct RefusingDevice {
+    device: Device,
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    writes: Writes,
+}
+
+impl DacBackend for RefusingDevice {
+    fn dac_type(&self) -> DacType {
+        self.device.dac_type()
+    }
+    fn caps(&self) -> &DacCapabilities {
+        self.device.caps()
+    }
+    fn connect(&mut self) -> DacResult<()> {
+        Ok(())
+    }
+    fn disconnect(&mut self) -> DacResult<()> {
+        Ok(())
+    }
+    fn is_connected(&self) -> bool {
+        true
+    }
+    fn stop(&mut self) -> DacResult<()> {
+        Ok(())
+    }
+    fn set_shutter(&mut self, _open: bool) -> DacResult<()> {
+        Ok(())
+    }
+}
+
+impl FifoBackend for RefusingDevice {
+    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        self.writes.lock().unwrap().push((pps, points.to_vec()));
+        Ok(match self.meanwhile.take() {
+            Some(meanwhile) => {
+                meanwhile();
+                WriteOutcome::WouldBlock
+            }
+            None => WriteOutcome::Written,
+        })
+    }
+    fn estimator(&self) -> &dyn BufferEstimator {
+        self.device.estimator()
+    }
+}
+
+impl RefusedOnce {
+    fn new(is_armed: bool, meanwhile: fn(&SessionControl)) -> Self {
+        let (control_tx, control_rx) = mpsc::channel();
+        let control = SessionControl::new(control_tx, Duration::ZERO, 30_000);
+        if is_armed {
+            control.arm().unwrap();
+        }
+        while control_rx.try_recv().is_ok() {}
+        let writes = Writes::default();
+        let handle = control.clone();
+        let device = RefusingDevice {
+            device: Device {
+                caps: caps(OutputModel::NetworkFifo),
+                estimator: SoftwareDecayEstimator::new(),
+                stops: Stops {
+                    reached: mpsc::channel().0,
+                    answers: Arc::new(Mutex::new(mpsc::channel().1)),
+                },
+            },
+            meanwhile: Some(Box::new(move || meanwhile(&handle))),
+            writes: Arc::clone(&writes),
+        };
+        let backend = BackendKind::fifo(Box::new(device)).unwrap();
+        let mut pipeline = pipeline(holding_travel(), Duration::ZERO, false);
+        pipeline.set_pending(long_red_frame());
+        Self {
+            adapter: for_backend(&backend, false).unwrap(),
+            backend,
+            pipeline,
+            control,
+            control_rx,
+            writes,
+        }
+    }
+
+    /// One step with the rate and the arming the driver has just read.
+    fn step(&mut self, pps: u32, is_armed: bool) {
+        let mut context = LoopCtx {
+            backend: &mut self.backend,
+            source: ContentSourceKind::Fifo(&mut self.pipeline),
+            control: &self.control,
+            control_rx: &self.control_rx,
+            metrics: &FrameSessionMetrics::new(true),
+            shutter_open: &mut ShutterState::Closed,
+            error_sink: &mut |_| {},
+            target_buffer: Duration::from_millis(20),
+            pps,
+            is_armed,
+            clock: &SystemClock,
+        };
+        self.adapter.step(&mut context);
+    }
+}
+
+/// The driver matches the armed state first and reads it for the step after
+/// that. A disarm can fall in between.
+#[test]
+fn a_refused_slice_does_not_go_out_lit_once_the_session_is_disarmed() {
+    let mut dac = RefusedOnce::new(true, |control| control.arm().unwrap());
+    dac.step(30_000, true);
+    dac.control.disarm().unwrap();
+    dac.step(30_000, false);
+    let writes = dac.writes.lock().unwrap();
+    assert!(writes[0].1.iter().any(|p| p.r > 0));
+    assert_eq!(writes.len(), 2);
+    assert!(writes[1].1.iter().all(is_dark));
+}
+
+/// A slice of half a millisecond of darkness must not become a tenth of that,
+/// nor a lit one thirty times as long.
+#[test]
+fn a_refused_slice_keeps_the_rate_it_was_made_for() {
+    let mut dac = RefusedOnce::new(true, |control| control.arm().unwrap());
+    dac.step(30_000, true);
+    dac.step(1_000, true);
+    dac.step(1_000, true);
+    let writes = dac.writes.lock().unwrap();
+    assert_eq!(writes[1], writes[0]);
+    assert_eq!(writes[2].0, 1_000, "the new rate from the next one on");
+}
+
+/// Nothing depends on a slice that was made while disarmed.
+#[test]
+fn a_repeated_disarm_makes_a_new_slice_as_it_always_did() {
+    let mut dac = RefusedOnce::new(false, |control| control.disarm().unwrap());
+    dac.step(30_000, false);
+    dac.step(1_000, false);
+    let writes = dac.writes.lock().unwrap();
+    assert_eq!((writes[0].0, writes[1].0), (30_000, 1_000));
 }
 
 /// Cuts, frames and repeated arms at random moments, with refused writes.
