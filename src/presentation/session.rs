@@ -379,7 +379,7 @@ impl FrameSession {
     // =========================================================================
 
     fn run_loop(
-        mut backend: BackendKind,
+        backend: BackendKind,
         config: FrameSessionConfig,
         control: SessionControl,
         control_rx: mpsc::Receiver<ControlMsg>,
