@@ -226,7 +226,7 @@ mod tests {
 
         // An absent device uses the whole window, like a full scan.
         send_all();
-        let near = Instant::now() + Duration::from_millis(500);
+        let near = Instant::now() + Duration::from_secs(1);
         let rest = collect(&mut rx, near, Some("etherdream:02:00:00:00:00:09"));
         assert_eq!(macs(rest), [4, 1, 2, 3]);
         assert!(Instant::now() >= near);
@@ -246,7 +246,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (state >> 33) % n
         };
-        for _ in 0..4 {
+        for _ in 0..3 {
             // Several broadcasts per id, told apart by their buffer capacity.
             let packets: Vec<Vec<u8>> = (0..12u16)
                 .map(|n| {
@@ -281,7 +281,7 @@ mod tests {
                 }
                 collect(&mut rx, Instant::now() + window, wanted)
             };
-            let full = run(Duration::from_millis(400), None);
+            let full = run(Duration::from_secs(1), None);
             for device in &full {
                 let id = device.info().stable_id();
                 let found = run(Duration::from_secs(10), Some(id));

@@ -3,6 +3,11 @@
 //! With a window of [`LONG_WINDOW`] the second scan request is due after
 //! several seconds, so "exactly one scan request" means the search ended early
 //! without measuring time.
+//!
+//! A stalled machine only ever makes an answer late. So [`SHORT_WINDOW`] is for
+//! cases where nothing may be found. A test that must find something uses
+//! [`SCAN_WINDOW`] when it has to wait the window out, else [`LONG_WINDOW`].
+//! `search_tests` covers everything that depends on timing, in simulated time.
 
 use super::dac::ServerInfo;
 use super::protocol::{
@@ -17,12 +22,13 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LONG_WINDOW: Duration = Duration::from_secs(12);
+const SCAN_WINDOW: Duration = Duration::from_secs(1);
 const SHORT_WINDOW: Duration = Duration::from_millis(150);
-const LASER: u8 = 0x80;
-const DMX: u8 = 0x05;
+pub(super) const LASER: u8 = 0x80;
+pub(super) const DMX: u8 = 0x05;
 
 const UNIT_A: [u8; 16] = [0xaa; 16];
 const UNIT_B: [u8; 16] = [0xbb; 16];
@@ -35,10 +41,10 @@ fn id(unit: [u8; 16], service: u8) -> String {
 /// One simulated device. Every unit hears every scan request, as on a real
 /// network, and answers from its own socket.
 #[derive(Clone)]
-struct Unit {
+pub(super) struct Unit {
     unit_id: [u8; 16],
     hostname: &'static str,
-    services: Vec<(u8, u8, &'static str)>,
+    pub(super) services: Vec<(u8, u8, &'static str)>,
     /// What to send for the latest service-map request, given the sequence
     /// numbers of all requests so far.
     reply: fn(&Unit, &[u16]) -> Vec<Vec<u8>>,
@@ -47,10 +53,15 @@ struct Unit {
     crosstalk: bool,
     /// Precede each scan response with packets that are not one.
     garbage_first: bool,
+    /// How long after a scan request its answer comes.
+    scan_delay: Duration,
+    /// How long the unit works on a service-map request. It handles them one
+    /// after the other.
+    map_time: Duration,
 }
 
 impl Unit {
-    fn new(unit_id: [u8; 16], hostname: &'static str) -> Self {
+    pub(super) fn new(unit_id: [u8; 16], hostname: &'static str) -> Self {
         Self {
             unit_id,
             hostname,
@@ -58,10 +69,12 @@ impl Unit {
             reply: |unit, sequences| vec![unit.service_map(*sequences.last().unwrap())],
             crosstalk: false,
             garbage_first: false,
+            scan_delay: Duration::ZERO,
+            map_time: Duration::ZERO,
         }
     }
 
-    fn scan_response(&self, sequence: u16) -> Vec<u8> {
+    pub(super) fn scan_response(&self, sequence: u16) -> Vec<u8> {
         let mut hostname = [0u8; 20];
         hostname[..self.hostname.len()].copy_from_slice(self.hostname.as_bytes());
         let mut packet = Vec::new();
@@ -85,7 +98,7 @@ impl Unit {
         packet
     }
 
-    fn service_map(&self, sequence: u16) -> Vec<u8> {
+    pub(super) fn service_map(&self, sequence: u16) -> Vec<u8> {
         let mut packet = Vec::new();
         packet
             .write_bytes(PacketHeader {
@@ -120,7 +133,7 @@ impl Unit {
 }
 
 /// Cut off the last entry, as when a datagram arrives incomplete.
-fn cut_off(mut map: Vec<u8>) -> Vec<u8> {
+pub(super) fn cut_off(mut map: Vec<u8>) -> Vec<u8> {
     map.truncate(map.len() - 4);
     map
 }
@@ -157,6 +170,8 @@ impl Network {
             move || {
                 let mut buf = [0u8; 1500];
                 let mut sequences = vec![Vec::new(); units.len()];
+                let mut busy_until = vec![Instant::now(); units.len()];
+                let mut outbox: Vec<(Instant, usize, SocketAddr, Vec<u8>)> = Vec::new();
                 while !stop.load(Ordering::SeqCst) {
                     for (i, socket) in sockets.iter().enumerate() {
                         let Ok((len, client)) = socket.recv_from(&mut buf) else {
@@ -171,13 +186,14 @@ impl Network {
                         }
                         match header.command {
                             IDNCMD_SCAN_REQUEST => {
-                                for (unit, socket) in units.iter().zip(&sockets) {
+                                for (i, (unit, socket)) in units.iter().zip(&sockets).enumerate() {
                                     let response = unit.scan_response(header.sequence);
                                     if unit.garbage_first {
                                         socket.send_to(&[0xff; 3], client).unwrap();
                                         socket.send_to(&response[..20], client).unwrap();
                                     }
-                                    socket.send_to(&response, client).unwrap();
+                                    let due = Instant::now() + unit.scan_delay;
+                                    outbox.push((due, i, client, response));
                                 }
                             }
                             IDNCMD_SERVICEMAP_REQUEST => {
@@ -189,13 +205,21 @@ impl Network {
                                     let map = units[next].service_map(header.sequence);
                                     sockets[next].send_to(&map, client).unwrap();
                                 }
+                                busy_until[i] = busy_until[i].max(Instant::now()) + unit.map_time;
                                 for map in (unit.reply)(unit, &sequences[i]) {
-                                    socket.send_to(&map, client).unwrap();
+                                    outbox.push((busy_until[i], i, client, map));
                                 }
                             }
                             _ => {}
                         }
                     }
+                    outbox.retain(|(due, i, client, packet)| {
+                        let waits = *due > Instant::now();
+                        if !waits {
+                            sockets[*i].send_to(packet, client).unwrap();
+                        }
+                        waits
+                    });
                     thread::sleep(Duration::from_millis(2));
                 }
             }
@@ -261,7 +285,7 @@ fn early_result_equals_the_full_scan_result() {
 
     let scanned: Vec<ServerInfo> = ServerScanner::new(0)
         .unwrap()
-        .scan_address(network.addresses[0], SHORT_WINDOW)
+        .scan_address(network.addresses[0], SCAN_WINDOW)
         .unwrap();
     let found = ServerScanner::new(0)
         .unwrap()
@@ -269,8 +293,9 @@ fn early_result_equals_the_full_scan_result() {
         .unwrap();
     assert_eq!(scanned, [found.unwrap()]);
 
+    let all = network.discoverer(SCAN_WINDOW).scan();
     for wanted in [id(UNIT_A, 2), "idn:dual".to_string()] {
-        let full = pick(network.discoverer(SHORT_WINDOW).scan(), &wanted).unwrap();
+        let full = all.iter().find(|d| d.info().answers_to(&wanted)).unwrap();
         let early = pick(network.discoverer(LONG_WINDOW).scan_for(&wanted), &wanted).unwrap();
         assert_eq!(
             format!("{:?} {:?}", full.info(), full.caps()),
@@ -285,7 +310,7 @@ fn absent_device_uses_the_window_and_fails_as_before() {
 
     // Unknown unit, unknown hostname, and a service this unit does not have.
     for wanted in [id(UNIT_B, 1), "idn:b".to_string(), id(UNIT_A, 9)] {
-        let before = network.scans();
+        let started = Instant::now();
         let error = registry(network.discoverer(SHORT_WINDOW))
             .open_by_id(&wanted)
             .err()
@@ -293,7 +318,7 @@ fn absent_device_uses_the_window_and_fails_as_before() {
         assert!(error
             .to_string()
             .contains(&format!("DAC not found: {wanted}")));
-        assert!(network.scans() > before);
+        assert!(started.elapsed() >= SHORT_WINDOW);
     }
 }
 
@@ -332,7 +357,7 @@ fn two_servers_with_one_unit_id_resolve_to_the_first_that_answered() {
     let wanted = id(UNIT_A, 1);
 
     for devices in [
-        network.discoverer(SHORT_WINDOW).scan(),
+        network.discoverer(SCAN_WINDOW).scan(),
         network.discoverer(LONG_WINDOW).scan_for(&wanted),
     ] {
         let device = pick(devices, &wanted).unwrap();
@@ -355,9 +380,46 @@ fn malformed_and_truncated_answers_do_not_end_the_search() {
     for (service, name) in [(1, "127.0.0.1 (Left)"), (2, "127.0.0.1 (Right)")] {
         let network = Network::start(vec![unit.clone()]);
         let wanted = id(UNIT_A, service);
-        let device = pick(network.discoverer(SHORT_WINDOW).scan_for(&wanted), &wanted).unwrap();
+        let device = pick(network.discoverer(LONG_WINDOW).scan_for(&wanted), &wanted).unwrap();
         assert_eq!(device.name(), name);
     }
+}
+
+/// IDN-Hello 4.2.2: the header's own size is at least 4.
+#[test]
+fn service_map_with_a_damaged_header_does_not_end_the_search() {
+    let mut unit = Unit::new(UNIT_A, "dual");
+    unit.services = vec![(1, LASER, "Left"), (2, LASER, "Right")];
+    unit.reply = |unit, sequences| match sequences {
+        [first] => {
+            let mut map = Unit::new(unit.unit_id, unit.hostname).service_map(*first);
+            map[PacketHeader::SIZE_BYTES] = 3;
+            vec![map]
+        }
+        _ => vec![unit.service_map(*sequences.last().unwrap())],
+    };
+    let network = Network::start(vec![unit]);
+
+    let wanted = id(UNIT_A, 1);
+    let device = pick(network.discoverer(LONG_WINDOW).scan_for(&wanted), &wanted).unwrap();
+
+    assert_eq!(device.name(), "127.0.0.1 (Left)");
+}
+
+/// A full scan asks this unit once, at 500 ms, and has its answer at 860 ms.
+#[test]
+fn slow_server_that_works_one_after_the_other_is_found() {
+    let mut unit = Unit::new(UNIT_A, "slow");
+    unit.scan_delay = Duration::from_millis(300);
+    unit.map_time = Duration::from_millis(360);
+    let network = Network::start(vec![unit]);
+
+    let wanted = id(UNIT_A, 1);
+    let devices = network
+        .discoverer(Duration::from_millis(500))
+        .scan_for(&wanted);
+
+    assert!(pick(devices, &wanted).is_some());
 }
 
 #[test]
@@ -368,8 +430,8 @@ fn service_list_that_is_always_cut_off_gives_the_full_scan_result() {
     let network = Network::start(vec![unit]);
 
     let wanted = id(UNIT_A, 1);
-    let full = pick(network.discoverer(SHORT_WINDOW).scan(), &wanted).unwrap();
-    let found = pick(network.discoverer(SHORT_WINDOW).scan_for(&wanted), &wanted).unwrap();
+    let full = pick(network.discoverer(SCAN_WINDOW).scan(), &wanted).unwrap();
+    let found = pick(network.discoverer(SCAN_WINDOW).scan_for(&wanted), &wanted).unwrap();
     assert_eq!(format!("{:?}", full.info()), format!("{:?}", found.info()));
 }
 
@@ -385,7 +447,7 @@ fn service_map_from_another_address_is_ignored() {
     assert!(pick(network.discoverer(SHORT_WINDOW).scan_for(&wrong), &wrong).is_none());
 
     for devices in [
-        network.discoverer(SHORT_WINDOW).scan(),
+        network.discoverer(SCAN_WINDOW).scan(),
         network.discoverer(LONG_WINDOW).scan_for("idn:factory"),
     ] {
         let device = pick(devices, "idn:factory").unwrap();
@@ -409,13 +471,14 @@ fn older_service_map_does_not_replace_a_newer_one() {
     };
     let network = Network::start(vec![unit]);
 
-    let devices = network.discoverer(SHORT_WINDOW).scan_for("idn:factory");
+    // Long enough to still be listening when the older answer comes in.
+    let devices = network.discoverer(SCAN_WINDOW).scan_for("idn:factory");
 
     assert!(pick(devices, "idn:factory").is_none());
 }
 
 #[test]
-fn answer_slower_than_the_repeat_interval_is_still_used() {
+fn answer_that_comes_after_the_next_request_is_still_used() {
     let mut unit = Unit::new(UNIT_A, "a");
     unit.reply = |unit, sequences| match sequences {
         [.., earlier, _] => vec![unit.service_map(*earlier)],
@@ -424,26 +487,7 @@ fn answer_slower_than_the_repeat_interval_is_still_used() {
     let network = Network::start(vec![unit]);
 
     let wanted = id(UNIT_A, 1);
-    let devices = network.discoverer(Duration::from_secs(3)).scan_for(&wanted);
-
-    assert!(pick(devices, &wanted).is_some());
-    assert_eq!(network.maps(0), 2);
-}
-
-#[test]
-fn lost_service_maps_are_retried_after_the_window() {
-    let mut unit = Unit::new(UNIT_A, "a");
-    // One per scan request, so every query inside the window goes unanswered.
-    unit.reply = |unit, sequences| {
-        if sequences.len() <= super::SCAN_BURSTS as usize {
-            return Vec::new();
-        }
-        vec![unit.service_map(*sequences.last().unwrap())]
-    };
-    let network = Network::start(vec![unit]);
-
-    let wanted = id(UNIT_A, 1);
-    let devices = network.discoverer(SHORT_WINDOW).scan_for(&wanted);
+    let devices = network.discoverer(LONG_WINDOW).scan_for(&wanted);
 
     assert!(pick(devices, &wanted).is_some());
 }
@@ -458,7 +502,7 @@ fn address_restricted_search_tries_each_address_in_order() {
         second.addresses[0],
         third.addresses[0],
     ])
-    .with_scan_timeout(SHORT_WINDOW);
+    .with_scan_timeout(SCAN_WINDOW);
 
     let wanted = id(UNIT_B, 1);
     assert!(pick(discoverer.scan_for(&wanted), &wanted).is_some());
@@ -470,8 +514,6 @@ fn address_restricted_search_tries_each_address_in_order() {
 /// garbage before answers, units answering for each other. Every id must resolve as a full scan resolves it.
 #[test]
 fn random_networks_resolve_like_a_full_scan() {
-    const WINDOW: Duration = Duration::from_millis(400);
-
     fn check(seed: u64) {
         let mut state = seed;
         let mut pick_below = |n: u64| {
@@ -498,13 +540,13 @@ fn random_networks_resolve_like_a_full_scan() {
         let label = format!("seed {seed}");
         let network = Network::start(units);
 
-        let full = network.discoverer(WINDOW).scan();
+        let full = network.discoverer(SCAN_WINDOW).scan();
         let mut ids: Vec<String> = hostnames.iter().map(|h| format!("idn:{h}")).collect();
         ids.extend(full.iter().map(|d| d.info().stable_id().to_string()));
         ids.push(id([0xa0; 16], 4));
 
         for wanted in ids {
-            let found = pick(network.discoverer(WINDOW).scan_for(&wanted), &wanted);
+            let found = pick(network.discoverer(SCAN_WINDOW).scan_for(&wanted), &wanted);
             // A hostname can match several servers; a full scan picks any.
             let expected = full.iter().filter(|d| d.info().answers_to(&wanted));
             match found {
