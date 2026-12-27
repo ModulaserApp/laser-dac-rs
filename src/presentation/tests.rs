@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "cut_tests.rs"]
+mod cut_tests;
+
 fn make_point(x: f32, y: f32) -> LaserPoint {
     LaserPoint::new(x, y, 65535, 0, 0, 65535)
 }

@@ -1,8 +1,23 @@
 //! PresentationEngine and ColorDelayLine — core frame lifecycle internals.
 
+use std::time::Duration;
+
 use crate::point::LaserPoint;
 
-use super::{Frame, TransitionContext, TransitionFn, TransitionPlan};
+use super::{duration_to_points, Frame, TransitionContext, TransitionFn, TransitionPlan};
+
+/// Where a cut starts, and how long the beam is held there first.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CutStart {
+    /// `None` when nothing was put out yet: the hold is then where the new
+    /// frame starts.
+    pub from: Option<LaserPoint>,
+    pub hold: Duration,
+}
+
+/// The shortest hold at any rate. Longer than an output filter that smooths
+/// over a few points looks back.
+const MIN_CUT_HOLD_POINTS: usize = 8;
 
 // =============================================================================
 // PresentationEngine
@@ -55,6 +70,18 @@ pub struct PresentationEngine {
     /// [`IdlePolicy::Park`](crate::config::IdlePolicy) so armed-but-idle output
     /// holds park instead of snapping to (0,0).
     idle_blank: LaserPoint,
+    /// Set until the next chunk or hardware frame, which starts the pending
+    /// frame at once.
+    cut: bool,
+    cut_start: CutStart,
+    /// A cut to an empty frame leaves the beam at the idle point. There is no
+    /// frame to loop there, so the transition function is not asked for one:
+    /// an application may light what it returns.
+    parked: bool,
+    /// Points of a cut's hold and travel that are still to be delivered.
+    cut_travel_left: usize,
+    /// How many points at the start of the last delivery belonged to it.
+    dark_prefix: usize,
 }
 
 impl PresentationEngine {
@@ -74,6 +101,11 @@ impl PresentationEngine {
             frame_swap_composed_pps: None,
             frame_capacity: None,
             idle_blank: LaserPoint::blanked(0.0, 0.0),
+            cut: false,
+            cut_start: CutStart::default(),
+            parked: false,
+            cut_travel_left: 0,
+            dark_prefix: 0,
         }
     }
 
@@ -101,6 +133,11 @@ impl PresentationEngine {
         self.transition_is_self_loop = false;
         self.frame_swap_transition_len = 0;
         self.frame_swap_composed_pps = None;
+        self.cut = false;
+        self.cut_start = CutStart::default();
+        self.parked = false;
+        self.cut_travel_left = 0;
+        self.dark_prefix = 0;
     }
 
     /// Returns true once a logical frame has been submitted to the engine.
@@ -113,7 +150,7 @@ impl PresentationEngine {
     ///
     /// If no current frame exists, the pending is immediately promoted.
     pub fn set_pending(&mut self, frame: Frame) {
-        if self.current_base.is_none() {
+        if self.current_base.is_none() && !self.cut {
             self.current_base = Some(frame);
             self.drawable_dirty = true;
             self.cursor = 0;
@@ -121,6 +158,53 @@ impl PresentationEngine {
             self.pending_base = Some(frame);
             // Don't mark dirty yet — we compose on promotion
         }
+    }
+
+    /// Submit a frame that replaces the current one at the next delivery
+    /// instead of at its end. A frame submitted before that takes its place.
+    /// The beam is held at [`CutStart::from`], because it may be crossing it
+    /// at speed, and then travels as the transition function plans. All of
+    /// that is dark.
+    pub(crate) fn cut_to(&mut self, frame: Frame) {
+        self.pending_base = Some(frame);
+        self.cut = true;
+    }
+
+    /// Where a cut in the next delivery starts. Told before each one, because
+    /// a disarm can still come between the request for a cut and the cut.
+    pub(crate) fn set_cut_start(&mut self, start: CutStart) {
+        self.cut_start = start;
+    }
+
+    pub(crate) fn cut_is_waiting(&self) -> bool {
+        self.cut
+    }
+
+    /// How many points at the start of the last chunk or hardware frame must
+    /// be dark: the hold and travel of a cut, and the idle point after a cut
+    /// to an empty frame.
+    pub(crate) fn dark_prefix(&self) -> usize {
+        self.dark_prefix
+    }
+
+    /// Take the frame of a requested cut and plan the way to it.
+    fn take_cut(&mut self, context: &TransitionContext) -> Option<(Frame, Vec<LaserPoint>)> {
+        if !std::mem::take(&mut self.cut) {
+            return None;
+        }
+        let frame = self.pending_base.take()?;
+        self.parked = frame.is_empty();
+        let to = frame.first_point().unwrap_or(&self.idle_blank);
+        let from = self.cut_start.from.unwrap_or(*to);
+        let from = LaserPoint::blanked(from.x, from.y);
+        let hold = duration_to_points(self.cut_start.hold, context.pps);
+        let mut travel = vec![from; hold.max(MIN_CUT_HOLD_POINTS)];
+        // `Coalesce` joins a frame to a beam that moves along with it. After a
+        // hold it only means that there is nothing left to travel.
+        if let TransitionPlan::Transition(points) = (self.transition_fn)(&from, to, context) {
+            travel.extend(points.iter().map(|p| LaserPoint::blanked(p.x, p.y)));
+        }
+        Some((frame, travel))
     }
 
     /// FIFO delivery: fill `buffer[..max_points]` from the current frame.
@@ -137,6 +221,18 @@ impl PresentationEngine {
         let max_points = max_points.min(buffer.len());
         let transition_context = TransitionContext { pps };
 
+        if let Some((frame, travel)) = self.take_cut(&transition_context) {
+            self.current_base = Some(frame);
+            self.drawable_dirty = true;
+            self.cursor = 0;
+            self.cut_travel_left = travel.len();
+            self.transition_buf = travel;
+            self.transition_cursor = 0;
+            self.transition_is_self_loop = false;
+        }
+        self.dark_prefix = self.cut_travel_left.min(max_points);
+        self.cut_travel_left -= self.dark_prefix;
+
         // Rebuild drawable if dirty (no-op when current_base is None)
         if self.drawable_dirty {
             self.refresh_drawable();
@@ -144,7 +240,7 @@ impl PresentationEngine {
 
         // No frame yet or empty frame: hold the idle-blank point (origin by
         // default, or the configured park position).
-        if self.current_base.is_none() || self.drawable.is_empty() {
+        if self.current_base.is_none() || (self.drawable.is_empty() && !self.parked) {
             buffer[..max_points].fill(self.idle_blank);
             return max_points;
         }
@@ -181,6 +277,18 @@ impl PresentationEngine {
                 buffer[written..written + n].copy_from_slice(&src[..n]);
                 written += n;
                 self.transition_cursor += n;
+                continue;
+            }
+
+            if self.parked {
+                if self.pending_base.as_ref().is_none_or(Frame::is_empty) {
+                    self.pending_base = None;
+                    // Also what a filter still holds from before, however long.
+                    self.dark_prefix = max_points;
+                    buffer[written..max_points].fill(self.idle_blank);
+                    return max_points;
+                }
+                self.promote_pending(&transition_context);
                 continue;
             }
 
@@ -233,14 +341,40 @@ impl PresentationEngine {
     /// On self-loop (no pending): computes `transition_fn(A.last, A.first)`,
     /// composes `[transition | A_points]` (or coalesced).
     pub fn compose_hardware_frame(&mut self, pps: u32) -> &[LaserPoint] {
+        self.compose_drawable(pps);
+        // A small frame, or one that fills the device, has no room for all of a
+        // cut's travel. The rest of the darkness goes to the frames after it.
+        let dark = self.cut_travel_left.min(self.drawable.len());
+        self.cut_travel_left -= dark;
+        self.dark_prefix = if self.parked {
+            self.drawable.len()
+        } else {
+            dark
+        };
+        &self.drawable
+    }
+
+    fn compose_drawable(&mut self, pps: u32) {
         let transition_context = TransitionContext { pps };
+        if let Some((frame, travel)) = self.take_cut(&transition_context) {
+            self.drawable.clear();
+            self.drawable.extend_from_slice(&travel);
+            self.drawable.extend_from_slice(frame.points());
+            if self.parked {
+                self.drawable.push(self.idle_blank);
+            }
+            self.frame_swap_transition_len = travel.len();
+            self.clamp_to_capacity();
+            self.cut_travel_left = travel.len();
+            self.frame_swap_composed_pps = Some(pps);
+            self.current_base = Some(frame);
+            self.drawable_dirty = true;
+            return;
+        }
         if let Some(pending) = self.pending_base.take() {
             // Frame change: A→B transition.
             // Compute transition from current (A) to pending (B) BEFORE promoting.
-            let plan = match (
-                self.current_base.as_ref().and_then(|c| c.last_point()),
-                pending.first_point(),
-            ) {
+            let plan = match (self.end_of_current(), pending.first_point()) {
                 (Some(last), Some(first)) => (self.transition_fn)(last, first, &transition_context),
                 _ => TransitionPlan::Transition(vec![]),
             };
@@ -270,11 +404,12 @@ impl PresentationEngine {
             self.clamp_to_capacity();
             self.frame_swap_composed_pps = Some(pps);
 
+            self.parked &= pending.is_empty();
             // Promote B to current. Mark dirty so next call builds self-loop.
             self.current_base = Some(pending);
             self.drawable_dirty = true;
 
-            return &self.drawable;
+            return;
         }
 
         // No pending: self-loop for current frame. Runtime PPS participates in
@@ -282,8 +417,6 @@ impl PresentationEngine {
         if self.drawable_dirty || self.frame_swap_composed_pps != Some(pps) {
             self.refresh_drawable_for_frame_swap(&transition_context);
         }
-
-        &self.drawable
     }
 
     /// Rebuild drawable for frame-swap: includes self-loop transition.
@@ -346,6 +479,14 @@ impl PresentationEngine {
         }
     }
 
+    /// Where the beam is when the current frame ends.
+    fn end_of_current(&self) -> Option<&LaserPoint> {
+        if self.parked {
+            return Some(&self.idle_blank);
+        }
+        self.current_base.as_ref().and_then(Frame::last_point)
+    }
+
     /// Promote pending frame to current for FIFO delivery.
     ///
     /// Computes the A→B transition, promotes the pending frame, rebuilds
@@ -353,14 +494,12 @@ impl PresentationEngine {
     fn promote_pending(&mut self, transition_context: &TransitionContext) {
         let pending = self.pending_base.take().unwrap();
 
-        let plan = match (
-            self.current_base.as_ref().and_then(|f| f.last_point()),
-            pending.first_point(),
-        ) {
+        let plan = match (self.end_of_current(), pending.first_point()) {
             (Some(last), Some(first)) => (self.transition_fn)(last, first, transition_context),
             _ => TransitionPlan::Transition(vec![]),
         };
 
+        self.parked = false;
         self.current_base = Some(pending);
         self.refresh_drawable();
 
