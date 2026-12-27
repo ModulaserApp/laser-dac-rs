@@ -233,17 +233,23 @@ impl SlicePipeline {
                 );
             }
         }
-        self.blank_cut_travel();
+        self.keep_dark(n, is_armed);
 
         self.cached_len = n;
         self.cached = true;
         &self.buf[..n]
     }
 
-    /// Once more after the output filter, which may carry points of the old
-    /// frame over from the slice before.
-    fn blank_cut_travel(&mut self) {
-        blank_prefix(&mut self.buf[..self.engine.dark_prefix()]);
+    /// Last of all: the color delay and the output filter may carry light over
+    /// from the slice before, into the way of a cut or into a slice for a
+    /// disarmed session.
+    fn keep_dark(&mut self, n: usize, is_armed: bool) {
+        let dark = if is_armed {
+            self.engine.dark_prefix()
+        } else {
+            n
+        };
+        blank_prefix(&mut self.buf[..dark]);
     }
 
     /// Produce a fresh frame-swap frame. Returns `&[]` if no logical frame.
@@ -288,7 +294,7 @@ impl SlicePipeline {
                 },
             );
         }
-        self.blank_cut_travel();
+        self.keep_dark(n, is_armed);
 
         self.cached_len = n;
         self.cached = true;

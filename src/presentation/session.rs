@@ -382,7 +382,7 @@ impl FrameSession {
     /// | --- | --- | --- |
     /// | Ether Dream | 80 ms, less where 80 % of its ring is less | The device's ring, from 1,799 points up depending on the model |
     /// | LaserCube Wi-Fi | 120 ms, library and device together | Twice the device's buffer or 8 packets, whichever is more, in the library (12,000 points for a buffer of 6,000), and the device's buffer |
-    /// | IDN | The packet being sent, and what the projector buffers. A packet is 10 ms, or one point where that takes longer | None: packets pile up in the library while it waits for an acknowledgement |
+    /// | IDN | The packet being sent, and what the projector buffers. A packet holds the points of 10 ms, rounded up, but no more than fit in one: at 30,000 points a second 179 of them are 6 ms, at 101 two of them are 20 ms | None: packets pile up in the library while it waits for an acknowledgement |
     /// | AVB | 50 ms, and what the audio device buffers | 200 ms, and what the audio device buffers |
     /// | Oscilloscope | 50 ms, and what the audio device buffers | 100 ms or 4,096 samples, whichever is more, and what the audio device buffers |
     /// | LaserCube USB | One write of 512 points, and the device's ring: 768 points on the one measured | The same, with the ring the device reports |

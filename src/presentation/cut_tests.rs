@@ -538,7 +538,8 @@ fn a_parked_chunk_is_dark_whatever_the_filter_still_holds() {
 }
 
 /// A fingerprint of what the library made of random frames, rates, delays,
-/// slice sizes and arm changes before it could cut (0.14.3).
+/// slice sizes and arm changes before it could cut (0.14.3). Of a slice made
+/// while disarmed only the path counts: 0.14.3 could let light into it.
 #[test]
 fn output_without_a_cut_is_what_it_always_was() {
     let mut random = 0x9e37_79b9_7f4a_7c15_u64;
@@ -585,17 +586,23 @@ fn output_without_a_cut_is_what_it_always_was() {
                 _ => {}
             }
             let armed = next(8) != 0;
-            count(if swap {
+            let made = if swap {
                 pipeline.produce_frame_swap(pps, armed)
             } else {
                 pipeline.produce_fifo_chunk(1 + next(1200) as usize, pps, armed)
-            });
+            };
+            if armed {
+                count(made);
+            } else {
+                let path = made.iter().map(|p| LaserPoint::blanked(p.x, p.y));
+                count(&path.collect::<Vec<_>>());
+            }
             if next(10) == 0 {
                 FifoContentSource::on_disarm(&mut pipeline);
             }
         }
     }
-    assert_eq!(print, 6_751_075_490_386_874_752);
+    assert_eq!(print, 9_317_391_657_464_435_072);
 }
 
 fn caps(output_model: OutputModel) -> DacCapabilities {
@@ -979,7 +986,8 @@ impl RefusedOnce {
             writes: Arc::clone(&writes),
         };
         let backend = BackendKind::fifo(Box::new(device)).unwrap();
-        let mut pipeline = pipeline(holding_travel(), Duration::ZERO, false);
+        // The delay and the filter both hold light back from slice to slice.
+        let mut pipeline = pipeline(holding_travel(), Duration::from_micros(300), true);
         pipeline.set_pending(long_red_frame());
         Self {
             adapter: for_backend(&backend, false).unwrap(),
@@ -1035,6 +1043,34 @@ fn a_refused_slice_keeps_the_rate_it_was_made_for() {
     let writes = dac.writes.lock().unwrap();
     assert_eq!(writes[1], writes[0]);
     assert_eq!(writes[2].0, 1_000, "the new rate from the next one on");
+}
+
+/// The driver resets the color delay on a disarm. A slice can be made before
+/// that, and a filter need not reset at all.
+#[test]
+fn a_slice_for_a_disarmed_session_is_dark_after_the_delay_and_the_filter() {
+    for swap in [false, true] {
+        let mut pipeline = SlicePipeline::new(
+            PresentationEngine::new(holding_travel()),
+            Duration::from_micros(300),
+            Some(Box::new(Late::by(25))),
+            IdlePolicy::Blank,
+            0,
+        );
+        pipeline.set_pending(long_red_frame());
+        let mut make = |is_armed| {
+            let made = if swap {
+                pipeline.produce_frame_swap(30_000, is_armed).to_vec()
+            } else {
+                pipeline.produce_fifo_chunk(100, 30_000, is_armed).to_vec()
+            };
+            FifoContentSource::commit_written(&mut pipeline, 0, is_armed);
+            made
+        };
+        assert!(make(true).iter().any(|p| p.r > 0));
+        assert!(make(false).iter().all(is_dark), "frame swap: {swap}");
+        assert!(make(false).iter().all(is_dark), "frame swap: {swap}");
+    }
 }
 
 /// Nothing depends on a slice that was made while disarmed.
