@@ -15,8 +15,8 @@ use laser_dac::receiver::{
 };
 use laser_dac::types::DacType;
 use laser_dac::{
-    BackendKind, Dac, DacBackend, DacInfo, FifoBackend, Frame, FrameSessionConfig, IdnBackend,
-    LaserPoint, WriteOutcome,
+    BackendKind, Dac, DacBackend, DacInfo, FifoBackend, Frame, FrameSession, FrameSessionConfig,
+    IdnBackend, LaserPoint, WriteOutcome,
 };
 
 const PPS: u32 = 30_000;
@@ -288,21 +288,92 @@ fn drop_waits_until_the_projector_confirmed_dark() {
     assert!(dark >= DARK_ENOUGH_US, "only {dark} us when drop returned");
 }
 
-#[test]
-fn ending_a_frame_session_goes_dark_before_the_close() {
-    let projector = Projector::new();
+/// An armed session whose light, a line drawn from left to right, has reached
+/// the projector.
+fn playing_session(projector: &Projector) -> FrameSession {
     let backend = backend_for(projector.addr);
     let info = DacInfo::new("idn:dark", "dark", DacType::Idn, backend.caps().clone());
     let dac = Dac::new(info, BackendKind::fifo(Box::new(backend)).unwrap());
     let (session, _) = dac
         .start_frame_session(FrameSessionConfig::new(PPS))
         .unwrap();
-    session.send_frame(Frame::new(lit(500)));
+    session.send_frame(line(-0.25));
     session.control().arm().unwrap();
-    projector.wait_for(|e| e.iter().filter(|e| matches!(e, Event::Lit { .. })).count() > 10);
+    projector.wait_for(|e| count_lit(e) > 10);
+    session
+}
+
+fn line(y: f32) -> Frame {
+    let point = |i| LaserPoint::new(-0.9 + 0.0036 * i as f32, y, 65535, 65535, 65535, 65535);
+    Frame::new((0..500).map(point).collect::<Vec<_>>())
+}
+
+fn position(event: &Event) -> Option<(f32, f32)> {
+    match *event {
+        Event::Lit { x, y } | Event::Dark { x, y, .. } => Some((x, y)),
+        Event::Closed => None,
+    }
+}
+
+/// The dark points that stand still right before the close, and what came before
+/// them.
+fn standing_at_the_end(events: &[Event]) -> (&[Event], &[Event]) {
+    let (closed, points) = events.split_last().unwrap();
+    assert_eq!(*closed, Event::Closed);
+    let end = position(points.last().unwrap());
+    let standing = points
+        .iter()
+        .rev()
+        .take_while(|e| matches!(e, Event::Dark { .. }) && position(e) == end)
+        .count();
+    let (before, standing) = points.split_at(points.len() - standing);
+    assert!(dark_us_at_end(standing) >= DARK_ENOUGH_US);
+    (standing, before)
+}
+
+/// The dark points stand where the light ended.
+fn assert_dark_where_the_light_was(events: &[Event]) {
+    let (standing, before) = standing_at_the_end(events);
+    if let Some(light @ Event::Lit { .. }) = before.last() {
+        assert_eq!(position(light), position(&standing[0]));
+    }
+}
+
+#[test]
+fn ending_a_frame_session_goes_dark_before_the_close() {
+    let projector = Projector::new();
+    let session = playing_session(&projector);
     session.control().stop().unwrap();
     session.join().unwrap();
-    projector.assert_dark_then_closed();
+    let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
+    assert_dark_where_the_light_was(&events);
+}
+
+/// A disarmed session parks the mirrors with dark points of its own. The ones at
+/// the end stay there, and do not go back to where the light was.
+#[test]
+fn ending_a_disarmed_session_stays_dark_where_it_parked() {
+    let projector = Projector::new();
+    let session = playing_session(&projector);
+    session.control().disarm().unwrap();
+    let disarmed = projector.wait_for(|e| dark_us_at_end(e) >= DARK_ENOUGH_US);
+    session.control().stop().unwrap();
+    session.join().unwrap();
+    let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
+    assert_eq!(count_lit(&events[disarmed.len()..]), 0);
+    let (standing, _) = standing_at_the_end(&events);
+    assert_eq!(position(&standing[0]), position(disarmed.last().unwrap()));
+}
+
+#[test]
+fn ending_a_session_right_after_a_cut_goes_dark() {
+    let projector = Projector::new();
+    let session = playing_session(&projector);
+    session.cut_to(line(0.5));
+    session.control().stop().unwrap();
+    session.join().unwrap();
+    let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
+    assert_dark_where_the_light_was(&events);
 }
 
 #[test]
