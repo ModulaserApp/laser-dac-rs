@@ -133,15 +133,22 @@ pub trait FifoBackend: DacBackend {
     /// Clear the device-side queue (drop all buffered-but-unplayed points) and
     /// reset queue-depth bookkeeping.
     ///
-    /// Called by the scheduler when re-arming an
-    /// [`OutputModel::BlockingFifo`](crate::device::OutputModel::BlockingFifo)
-    /// device whose hardware ring does not drain while output is disabled
-    /// (e.g. LaserCube USB), so stale points do not replay on re-arm. The
-    /// default is a no-op: FIFO devices that keep draining while disarmed empty
-    /// their queue on their own and have nothing to clear.
+    /// Called by the scheduler on every arm, before the shutter opens, so that
+    /// points from before a disarm do not play after it. That matters for a
+    /// device whose ring does not drain while output is disabled (LaserCube
+    /// USB), and for a queue on this side that a short disarm does not empty
+    /// (AVB). The default is a no-op.
     fn reset_device_buffer(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Forget the color of the last written points, not their position.
+    ///
+    /// Called right before a write whose light was taken out, because the
+    /// session was disarmed or its frame was cut short. A backend that makes
+    /// points in between those it is given (AVB) would otherwise blend the last
+    /// lit one into the first dark one. The default is a no-op.
+    fn forget_color(&mut self) {}
 }
 
 // =============================================================================
@@ -414,6 +421,13 @@ impl BackendKind {
         match &mut self.inner {
             BackendVariant::Fifo(b) => b.reset_device_buffer(),
             BackendVariant::FrameSwap(_) => Ok(()),
+        }
+    }
+
+    /// See [`FifoBackend::forget_color`].
+    pub(crate) fn forget_color(&mut self) {
+        if let BackendVariant::Fifo(b) = &mut self.inner {
+            b.forget_color();
         }
     }
 

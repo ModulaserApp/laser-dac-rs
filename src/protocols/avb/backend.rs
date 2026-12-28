@@ -568,11 +568,39 @@ impl DacBackend for AvbBackend {
         if let Some(runtime) = &self.runtime {
             runtime.shutter_open.store(open, Ordering::Release);
         }
+        if !open {
+            // The callback reads the shutter once per buffer, so it can still
+            // play the start of what is written next.
+            self.forget_color();
+        }
         Ok(())
     }
 }
 
 impl FifoBackend for AvbBackend {
+    /// The queue only empties as fast as it plays, so after a short disarm it
+    /// would still hold what was queued before it.
+    fn reset_device_buffer(&mut self) -> Result<()> {
+        if let Some(runtime) = &self.runtime {
+            runtime.clear_queue();
+        }
+        self.resampler.reset();
+        Ok(())
+    }
+
+    fn forget_color(&mut self) {
+        self.resampler.change_carried(|point| {
+            *point = StreamPoint {
+                x: point.x,
+                y: point.y,
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                i: 0.0,
+            };
+        });
+    }
+
     fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> Result<WriteOutcome> {
         let runtime = self
             .runtime
@@ -1655,6 +1683,66 @@ mod tests {
 
         backend.disconnect().unwrap();
         assert!(!backend.is_connected());
+    }
+
+    /// Muting leaves the queue as it is, and the resampler the point it goes on
+    /// from. The driver resets the buffer between closing and opening.
+    #[test]
+    fn nothing_from_before_a_disarm_is_played_after_an_arm() {
+        let engine = Arc::new(FakeAudioEngine::new(6));
+        engine.paused.store(true, Ordering::Release);
+        let mut backend = AvbBackend::with_engine_for_test("MOTU AVB Main".to_string(), 0, engine);
+        backend.connect().unwrap();
+        backend.set_shutter(true).unwrap();
+        let old = vec![LaserPoint::new(0.5, 0.5, u16::MAX, 0, 0, u16::MAX); 50];
+        backend.try_write_points(30_000, &old).unwrap();
+
+        backend.set_shutter(false).unwrap();
+        backend.reset_device_buffer().unwrap();
+        backend.set_shutter(true).unwrap();
+        let dark = vec![LaserPoint::blanked(0.5, 0.5); 50];
+        backend.try_write_points(30_000, &dark).unwrap();
+
+        let mut played = vec![0.0; 200 * CHANNELS_XYRGBI];
+        let runtime = backend.runtime.as_ref().unwrap();
+        fill_output_buffer(&mut played, CHANNELS_XYRGBI, runtime);
+        let lit = played.chunks(CHANNELS_XYRGBI).filter(|p| p[2] > 0.0);
+        assert_eq!(lit.count(), 0);
+        backend.disconnect().unwrap();
+    }
+
+    /// Between the last lit point and the first dark one lie samples of both. A
+    /// callback that saw the shutter open can play them after it was closed.
+    #[test]
+    fn no_sample_after_the_light_is_taken_out_is_lit() {
+        let play = |takes_light_out: fn(&mut AvbBackend)| {
+            let engine = Arc::new(FakeAudioEngine::new(6));
+            engine.paused.store(true, Ordering::Release);
+            let mut backend =
+                AvbBackend::with_engine_for_test("MOTU AVB Main".to_string(), 0, engine);
+            backend.connect().unwrap();
+            let lit = vec![LaserPoint::new(0.5, 0.5, u16::MAX, 0, 0, u16::MAX); 50];
+            backend.try_write_points(30_000, &lit).unwrap();
+            let runtime = Arc::clone(backend.runtime.as_ref().unwrap());
+            while runtime.pop_point().is_some() {}
+            takes_light_out(&mut backend);
+            let dark = vec![LaserPoint::blanked(0.45, 0.5); 50];
+            backend.try_write_points(30_000, &dark).unwrap();
+            let played: Vec<_> = std::iter::from_fn(|| runtime.pop_point()).collect();
+            backend.disconnect().unwrap();
+            played
+        };
+        let blended = play(|_| {});
+        assert!(blended[0].r > 0.5);
+        let path = |played: &[StreamPoint]| played.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        let forgets: fn(&mut AvbBackend) = |backend| backend.forget_color();
+        let closes: fn(&mut AvbBackend) = |backend| backend.set_shutter(false).unwrap();
+        for (what, takes_light_out) in [("forget_color", forgets), ("closed shutter", closes)] {
+            let dark = play(takes_light_out);
+            let is_dark = |p: &StreamPoint| (p.r, p.g, p.b, p.i) == (0.0, 0.0, 0.0, 0.0);
+            assert!(dark.iter().all(is_dark), "{what}");
+            assert_eq!(path(&blended), path(&dark), "{what}: the position runs on");
+        }
     }
 
     #[test]

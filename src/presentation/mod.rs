@@ -124,6 +124,11 @@ pub struct OutputFilterContext {
 /// is only called again when a new presented slice is materialized.
 pub trait OutputFilter: Send + 'static {
     /// Reset internal continuity state after a stream break.
+    ///
+    /// A filter that remembers points or colors must forget them here. After
+    /// the filter, the library blanks the startup window and everything for a
+    /// disarmed session once more, but light from before the break that comes
+    /// out later than that is shown.
     fn reset(&mut self, _reason: OutputResetReason) {}
 
     /// Transform the final presented output in place.

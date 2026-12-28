@@ -180,17 +180,9 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
         }
         let pps = self.pending_pps;
 
-        // Making the slice, or waiting for the device, took time in which a cut
-        // can have been requested. Past this point the write is under way.
-        if ctx.control.is_cut_requested() {
-            source.blank_cached();
-        }
-        let (n, outcome) = match source.cached_slice() {
-            Some(slice) => (slice.len(), ctx.backend.write_frame_after_ready(pps, slice)),
-            None => {
-                self.write_pending = false;
-                return StepOutcome::Continue;
-            }
+        let Some((n, outcome)) = super::write_cached(ctx, pps) else {
+            self.write_pending = false;
+            return StepOutcome::Continue;
         };
 
         // Expected play time of the frame just handled; used to back off status
@@ -200,8 +192,6 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
 
         match outcome {
             Ok(WriteOutcome::Written) => {
-                ctx.metrics.mark_write_success();
-                source.commit_written(n, ctx.is_armed);
                 self.write_pending = false;
                 self.transient_retries = 0;
                 self.recent_play.rotate_left(1);

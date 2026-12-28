@@ -426,7 +426,7 @@ because the producer can't keep up (underrun) or the stream is disarmed. Set wit
 | ------- | -------- |
 | `IdlePolicy::Blank` (default) | Output blanked points at the origin (laser off, scanners parked at 0,0) |
 | `IdlePolicy::Park { x, y }` | Park the beam at `(x, y)` with the laser off |
-| `IdlePolicy::RepeatLast` | Repeat the last presented points (underrun only; falls back to `Blank` while disarmed) |
+| `IdlePolicy::RepeatLast` | Repeat the last presented points (underrun only; falls back to `Blank` while disarmed, and after the next arm until there are new points) |
 | `IdlePolicy::Stop` | Stop the stream entirely on underrun |
 
 ```rust

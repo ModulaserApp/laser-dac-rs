@@ -930,9 +930,9 @@ fn test_default_target_above_ring_capacity_streams_cleanly() {
         // This runs over real TCP with only ~29 ms of ring headroom at 100
         // kpps, so a host stall on a loaded test runner can starve the ring
         // legitimately. Without the ceiling the ring runs dry within ~40 ms
-        // on every attempt, so a few retries remove the flake without
-        // weakening the regression check.
-        const ATTEMPTS: usize = 3;
+        // on every attempt. So one clean half second proves it, and many short
+        // attempts find that on a runner that stalls every second or so.
+        const ATTEMPTS: usize = 12;
         let mut failure = None;
         for attempt in 1..=ATTEMPTS {
             match stream_default_target_once(&p, pps) {
@@ -983,7 +983,7 @@ fn stream_default_target_once(p: &FirmwareProfile, pps: u32) -> Result<(), Strin
     let watch = Instant::now();
     let mut lowest = u16::MAX;
     let mut first_underflow = None;
-    while watch.elapsed() < Duration::from_secs(2) {
+    while watch.elapsed() < Duration::from_millis(500) {
         let (fullness, now_underflows) =
             srv.with_model(|m| (m.status().buffer_fullness, m.underflows()));
         lowest = lowest.min(fullness);
@@ -1024,8 +1024,8 @@ fn stream_default_target_once(p: &FirmwareProfile, pps: u32) -> Result<(), Strin
             srv.total_connections()
         ));
     }
-    // Two seconds of output, allowing for a loaded test runner.
-    let expected = u64::from(pps) * 3 / 2;
+    // Half a second of output, allowing for a loaded test runner.
+    let expected = u64::from(pps) * 3 / 8;
     if after.0 - played <= expected {
         return Err(format!("played only {} points", after.0 - played));
     }

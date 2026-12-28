@@ -119,6 +119,11 @@ impl<T: CatmullInterp> StreamingResampler<T> {
         self.n_out = 0;
     }
 
+    /// Change the retained input samples. The phase runs on.
+    pub(crate) fn change_carried(&mut self, change: impl FnMut(&mut T)) {
+        self.buf.iter_mut().for_each(change);
+    }
+
     /// Update the conversion rates. When either rate changes the phase is reset
     /// so the new ratio starts cleanly (a mid-stream PPS change re-phases).
     pub(crate) fn set_rates(&mut self, from_rate: u32, to_rate: u32) {

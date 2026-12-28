@@ -1718,6 +1718,21 @@ impl FrameSwapBackend for FrameSwapTestBackend {
     }
 }
 
+/// Refuses for as long as `refusals` counts down. A test can set it to 0 at any
+/// moment, so an old count must not be written back over that.
+fn answer(refusals: &AtomicUsize) -> crate::backend::WriteOutcome {
+    let left = refusals.load(Ordering::SeqCst);
+    let refuses = left > 0
+        && refusals
+            .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+    if refuses {
+        crate::backend::WriteOutcome::WouldBlock
+    } else {
+        crate::backend::WriteOutcome::Written
+    }
+}
+
 struct RetryFifoTestBackend {
     connected: bool,
     caps: crate::device::DacCapabilities,
@@ -1782,19 +1797,12 @@ impl FifoBackend for RetryFifoTestBackend {
     ) -> DacResult<crate::backend::WriteOutcome> {
         self.writes.lock().unwrap().push(points.to_vec());
         let visible = points.iter().any(|point| point.intensity != 0);
-        let remaining_visible = self.block_next_visible_writes.load(Ordering::SeqCst);
-        if visible && remaining_visible > 0 {
-            self.block_next_visible_writes
-                .store(remaining_visible - 1, Ordering::SeqCst);
+        if visible
+            && answer(&self.block_next_visible_writes) == crate::backend::WriteOutcome::WouldBlock
+        {
             return Ok(crate::backend::WriteOutcome::WouldBlock);
         }
-        let remaining = self.block_next_writes.load(Ordering::SeqCst);
-        if remaining > 0 {
-            self.block_next_writes
-                .store(remaining - 1, Ordering::SeqCst);
-            return Ok(crate::backend::WriteOutcome::WouldBlock);
-        }
-        Ok(crate::backend::WriteOutcome::Written)
+        Ok(answer(&self.block_next_writes))
     }
 
     fn estimator(&self) -> &dyn BufferEstimator {
@@ -2076,19 +2084,7 @@ impl FrameSwapBackend for RetryFrameSwapTestBackend {
         points: &[LaserPoint],
     ) -> DacResult<crate::backend::WriteOutcome> {
         self.writes.lock().unwrap().push(points.to_vec());
-        // A test can end the refusals at any moment. Then the count has changed,
-        // and the old one must not be written back.
-        let left = self.block_next_writes.load(Ordering::SeqCst);
-        let refuses = left > 0
-            && self
-                .block_next_writes
-                .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok();
-        Ok(if refuses {
-            crate::backend::WriteOutcome::WouldBlock
-        } else {
-            crate::backend::WriteOutcome::Written
-        })
+        Ok(answer(&self.block_next_writes))
     }
 }
 
@@ -2156,19 +2152,12 @@ impl FifoBackend for RetryUdpTimedTestBackend {
     ) -> DacResult<crate::backend::WriteOutcome> {
         self.writes.lock().unwrap().push(points.to_vec());
         let visible = points.iter().any(|point| point.intensity != 0);
-        let remaining_visible = self.block_next_visible_writes.load(Ordering::SeqCst);
-        if visible && remaining_visible > 0 {
-            self.block_next_visible_writes
-                .store(remaining_visible - 1, Ordering::SeqCst);
+        if visible
+            && answer(&self.block_next_visible_writes) == crate::backend::WriteOutcome::WouldBlock
+        {
             return Ok(crate::backend::WriteOutcome::WouldBlock);
         }
-        let remaining = self.block_next_writes.load(Ordering::SeqCst);
-        if remaining > 0 {
-            self.block_next_writes
-                .store(remaining - 1, Ordering::SeqCst);
-            return Ok(crate::backend::WriteOutcome::WouldBlock);
-        }
-        Ok(crate::backend::WriteOutcome::Written)
+        Ok(answer(&self.block_next_writes))
     }
 
     fn estimator(&self) -> &dyn BufferEstimator {
@@ -2443,6 +2432,21 @@ impl crate::discovery::Discoverer for ReconnectBlockingFifoDiscoverer {
     }
 }
 
+/// For what comes in milliseconds, also on a machine that is busy with others.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Makes the device not ready, and returns once the session has found it so.
+/// No write is under way then.
+fn halt(ready: &AtomicBool, not_ready: &AtomicUsize) {
+    ready.store(false, Ordering::SeqCst);
+    let polls = not_ready.load(Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while not_ready.load(Ordering::SeqCst) == polls {
+        assert!(std::time::Instant::now() < deadline, "nobody asks");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 fn wait_for_writes(
     writes: &Arc<Mutex<Vec<Vec<LaserPoint>>>>,
     min_len: usize,
@@ -2604,6 +2608,7 @@ fn test_frame_session_frame_swap_retries_same_inflight_frame_on_wouldblock() {
     let writes = backend.writes.clone();
     let ready = backend.ready.clone();
     let block_next_writes = backend.block_next_writes.clone();
+    let not_ready = backend.not_ready.clone();
     let backend_kind = BackendKind::FrameSwap(Box::new(backend));
 
     let config = FrameSessionConfig::new(30_000)
@@ -2614,15 +2619,20 @@ fn test_frame_session_frame_swap_retries_same_inflight_frame_on_wouldblock() {
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    wait_for_writes(&writes, 1, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, 1, PATIENCE);
 
-    ready.store(false, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    halt(&ready, &not_ready);
     let before = writes.lock().unwrap().len();
-    block_next_writes.store(1, Ordering::SeqCst);
+    block_next_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
-    wait_for_writes(&writes, before + 2, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, before + 2, PATIENCE);
+    // The device takes it in the end, and gets the next frame.
+    block_next_writes.store(0, Ordering::SeqCst);
+    wait_until("the device takes the frame", || {
+        let writes = writes.lock().unwrap();
+        writes.last() != writes.get(before)
+    });
 
     let writes = writes.lock().unwrap();
     let first = &writes[before];
@@ -2635,6 +2645,13 @@ fn test_frame_session_frame_swap_retries_same_inflight_frame_on_wouldblock() {
         is_encoded_frame_swap_transition(first, 1.0, 5.0),
         "expected encoded A→B frame, got {:?}",
         first
+    );
+
+    let retries = writes[before..].iter().take_while(|w| *w == first).count();
+    assert!(
+        !is_encoded_frame_swap_transition(&writes[before + retries], 1.0, 5.0),
+        "the way from A to B is taken once, got {:?}",
+        writes[before + retries]
     );
 
     drop(writes);
@@ -2666,24 +2683,19 @@ fn test_frame_session_frame_swap_inflight_frame_stays_sticky_until_accepted() {
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    wait_for_writes(&writes, 1, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, 1, PATIENCE);
 
-    // Not ready once, so no write is under way any more.
-    ready.store(false, Ordering::SeqCst);
-    let polls = not_ready.load(Ordering::SeqCst);
-    while not_ready.load(Ordering::SeqCst) == polls {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    halt(&ready, &not_ready);
     let before = writes.lock().unwrap().len();
     // Refused until frame C is handed over, however long that takes.
     block_next_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
-    wait_for_writes(&writes, before + 2, std::time::Duration::from_secs(10));
+    wait_for_writes(&writes, before + 2, PATIENCE);
     session.send_frame(Frame::new(vec![make_point(9.0, 0.0)]));
     let refused = writes.lock().unwrap().len();
     block_next_writes.store(0, Ordering::SeqCst);
-    wait_for_writes(&writes, refused + 3, std::time::Duration::from_secs(10));
+    wait_for_writes(&writes, refused + 3, PATIENCE);
 
     let writes = writes.lock().unwrap();
     let is_a_to_b = |write: &[LaserPoint]| is_encoded_frame_swap_transition(write, 1.0, 5.0);
@@ -2730,38 +2742,37 @@ fn test_frame_session_udp_timed_retries_same_transition_chunk_on_wouldblock() {
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    wait_for_writes(&writes, 1, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, 1, PATIENCE);
 
-    let before = writes.lock().unwrap().len();
-    block_next_visible_writes.store(1, Ordering::SeqCst);
+    block_next_visible_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
-    wait_for_writes(&writes, before + 8, std::time::Duration::from_millis(400));
-
-    let writes = writes.lock().unwrap();
-    let retry_idx = writes[before..]
-        .windows(2)
-        .position(|window| window[0] == window[1] && is_transition_bearing_udp_chunk(&window[0]))
-        .unwrap_or_else(|| {
-            panic!(
-                "expected a retried transition-bearing UDP chunk, got {:?}",
-                &writes[before..]
-            )
-        });
-    let first = &writes[before + retry_idx];
-    assert!(
-        is_transition_bearing_udp_chunk(first),
-        "expected a transition-bearing UDP chunk, got {:?}",
-        first
-    );
-    if before + retry_idx + 2 < writes.len() {
-        assert_ne!(
-            first,
-            &writes[before + retry_idx + 2],
-            "retry should preserve one specific chunk, not collapse the whole output into a constant pattern"
+    // One write can have been under way. The next visible one is refused, and
+    // from then on it is that one every time.
+    let before = writes.lock().unwrap().len();
+    wait_for_writes(&writes, before + 5, PATIENCE);
+    let refused = {
+        let writes = writes.lock().unwrap();
+        let [.., first, second] = writes.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(first, second, "a refused UDP chunk is retried verbatim");
+        assert!(
+            is_transition_bearing_udp_chunk(first),
+            "expected a transition-bearing UDP chunk, got {first:?}"
         );
-    }
+        first.clone()
+    };
 
-    drop(writes);
+    block_next_visible_writes.store(0, Ordering::SeqCst);
+    let accepted = writes.lock().unwrap().len();
+    wait_for_writes(&writes, accepted + 5, PATIENCE);
+    assert!(
+        writes.lock().unwrap()[accepted..]
+            .iter()
+            .any(|write| *write != refused),
+        "once accepted, the output goes on"
+    );
+
     session.control().stop().unwrap();
     let exit = session.join();
     assert!(
@@ -3044,6 +3055,7 @@ fn test_frame_session_frame_swap_output_filter_not_rerun_for_retry() {
     let writes = backend.writes.clone();
     let ready = backend.ready.clone();
     let block_next_writes = backend.block_next_writes.clone();
+    let not_ready = backend.not_ready.clone();
     let backend_kind = BackendKind::FrameSwap(Box::new(backend));
     let (filter, observations) = RecordingFilter::new();
 
@@ -3056,20 +3068,15 @@ fn test_frame_session_frame_swap_output_filter_not_rerun_for_retry() {
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    wait_for_writes(&writes, 1, std::time::Duration::from_millis(200));
-    wait_for_filter_calls(&observations, 1, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, 1, PATIENCE);
+    wait_for_filter_calls(&observations, 1, PATIENCE);
 
-    ready.store(false, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    halt(&ready, &not_ready);
     let before_writes = writes.lock().unwrap().len();
-    block_next_writes.store(1, Ordering::SeqCst);
+    block_next_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
-    wait_for_writes(
-        &writes,
-        before_writes + 2,
-        std::time::Duration::from_millis(200),
-    );
+    wait_for_writes(&writes, before_writes + 2, PATIENCE);
 
     let retried_frame = {
         let writes = writes.lock().unwrap();
@@ -3118,10 +3125,10 @@ fn test_frame_session_fifo_output_filter_not_rerun_for_inner_retry() {
     session.control().arm().unwrap();
     block_next_visible_writes.store(1, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    wait_for_filter_calls(&observations, 1, std::time::Duration::from_millis(200));
+    wait_for_filter_calls(&observations, 1, PATIENCE);
 
     let retried_chunk = observations.invocations.lock().unwrap()[0].points.clone();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    let deadline = std::time::Instant::now() + PATIENCE;
     while std::time::Instant::now() < deadline {
         let duplicated = writes
             .lock()
@@ -3273,16 +3280,17 @@ fn test_frame_session_udp_timed_metrics_advance_while_retrying_same_chunk() {
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    let baseline_write = wait_for_write_success(&metrics, std::time::Duration::from_millis(200));
-    let before_writes = writes.lock().unwrap().len();
-    let before_activity = metrics.last_loop_activity().unwrap();
+    wait_for_write_success(&metrics, PATIENCE);
 
-    block_next_writes.store(20, Ordering::SeqCst);
-    wait_for_writes(
-        &writes,
-        before_writes + 2,
-        std::time::Duration::from_millis(200),
-    );
+    block_next_writes.store(usize::MAX, Ordering::SeqCst);
+    // One write can have been under way. From the second on they are refused.
+    let before_writes = writes.lock().unwrap().len();
+    wait_for_writes(&writes, before_writes + 2, PATIENCE);
+    let baseline_write = metrics.last_write_success().unwrap();
+    let before_activity = metrics.last_loop_activity().unwrap();
+    // However many there have been until now: activity is noted after a write.
+    let sampled = writes.lock().unwrap().len();
+    wait_for_writes(&writes, sampled + 2, PATIENCE);
 
     assert!(
         metrics.last_loop_activity().unwrap() > before_activity,
@@ -3335,6 +3343,7 @@ fn test_frame_session_metrics_write_success_only_advances_on_successful_write() 
     let writes = backend.writes.clone();
     let ready = backend.ready.clone();
     let block_next_writes = backend.block_next_writes.clone();
+    let not_ready = backend.not_ready.clone();
     let backend_kind = BackendKind::FrameSwap(Box::new(backend));
 
     let config = FrameSessionConfig::new(30_000)
@@ -3346,33 +3355,25 @@ fn test_frame_session_metrics_write_success_only_advances_on_successful_write() 
 
     session.control().arm().unwrap();
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
-    let first_write = wait_for_write_success(&metrics, std::time::Duration::from_millis(200));
+    let first_write = wait_for_write_success(&metrics, PATIENCE);
     assert!(first_write <= metrics.last_write_success().unwrap());
 
-    ready.store(false, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    halt(&ready, &not_ready);
     let baseline_write = metrics.last_write_success().unwrap();
     let before_writes = writes.lock().unwrap().len();
-    block_next_writes.store(3, Ordering::SeqCst);
+    block_next_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
 
-    wait_for_writes(
-        &writes,
-        before_writes + 2,
-        std::time::Duration::from_millis(200),
-    );
+    wait_for_writes(&writes, before_writes + 2, PATIENCE);
     assert_eq!(
         metrics.last_write_success(),
         Some(baseline_write),
         "WouldBlock retries must not look like successful writes"
     );
 
-    let next_write = wait_for_write_success_after(
-        &metrics,
-        baseline_write,
-        std::time::Duration::from_millis(200),
-    );
+    block_next_writes.store(0, Ordering::SeqCst);
+    let next_write = wait_for_write_success_after(&metrics, baseline_write, PATIENCE);
     assert!(next_write > baseline_write);
 
     session.control().stop().unwrap();
@@ -4694,6 +4695,7 @@ mod driver_run_virtual_clock {
         }
         fn commit_written(&mut self, _n: usize, _armed: bool) {}
         fn discard_cached(&mut self) {}
+        fn blank_cached(&mut self) {}
         fn reserve_buf(&mut self, _n: usize) {}
         fn on_reconnect(&mut self, _info: &DacInfo) {}
         fn is_ended(&self) -> bool {

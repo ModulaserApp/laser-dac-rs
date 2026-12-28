@@ -28,7 +28,7 @@ use crate::backend::{BackendKind, WriteOutcome};
 use crate::device::DacInfo;
 
 use super::super::content_source::ContentSourceKind;
-use super::{close_if_disarmed, LoopCtx, OutputModelAdapter, StepOutcome};
+use super::{close_if_disarmed, LoopCtx, OutputModelAdapter, ShutterState, StepOutcome};
 
 /// Points per blocking write. 512 = 8 × the LaserDock bulk packet (64) and
 /// ≈17ms at 30kpps — comfortably above the ring drain rate (no underruns) while
@@ -62,10 +62,11 @@ impl BlockingFifoAdapter {
 
 impl OutputModelAdapter for BlockingFifoAdapter {
     fn step(&mut self, ctx: &mut LoopCtx<'_>) -> StepOutcome {
-        // Disarmed: output is disabled and the device drains nothing, so a
-        // blocking write would wedge. Idle (processing control messages) until
-        // re-armed.
-        if !ctx.is_armed {
+        // While output is disabled the device drains nothing, so a blocking
+        // write would wedge. Idle (processing control messages) until the
+        // driver has cleared the ring and opened the output. An armed session
+        // is not enough: a disarm in the middle of that puts it off.
+        if !ctx.is_armed || *ctx.shutter_open != ShutterState::Open {
             if let Err(stopped) = ctx.sleep_with_control_check(IDLE_SLEEP) {
                 return stopped;
             }
@@ -98,28 +99,18 @@ impl OutputModelAdapter for BlockingFifoAdapter {
             self.retained_pps = ctx.pps;
         }
 
-        // Making the slice, or waiting for the device, took time in which a cut
-        // can have been requested. Past this point the write is under way.
-        if ctx.control.is_cut_requested() {
-            source.blank_cached();
-        }
         // Blocking write: `try_write` stalls until the device ring accepts the
         // whole chunk, which is the pacing we rely on. The backend bounds the
         // stall (LaserCube USB: `Stream::data_write_timeout`) and reports a
         // device that stops draining as an error, which ends below in a
         // disconnect; stop and disarm are handled once it returns.
-        let (n, outcome) = match source.cached_slice() {
-            Some(slice) => (slice.len(), ctx.backend.try_write(self.retained_pps, slice)),
-            None => {
-                self.has_retain = false;
-                return StepOutcome::Continue;
-            }
+        let Some((_, outcome)) = super::write_cached(ctx, self.retained_pps) else {
+            self.has_retain = false;
+            return StepOutcome::Continue;
         };
 
         match outcome {
             Ok(WriteOutcome::Written) => {
-                ctx.metrics.mark_write_success();
-                source.commit_written(n, ctx.is_armed);
                 self.has_retain = false;
             }
             Ok(WriteOutcome::WouldBlock) => {
@@ -145,7 +136,7 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 // (LaserCube USB drops its stream, which sends output-off and
                 // ring-clear). That is best effort: those commands can time
                 // out on a wedged device and their result is not checked.
-                source.discard_cached();
+                ctx.source.discard_cached();
                 self.has_retain = false;
                 if !e.is_disconnected() {
                     log::warn!("write error, disconnecting backend: {e}");
@@ -326,7 +317,7 @@ mod tests {
                 control,
                 rx,
                 metrics,
-                shutter: crate::presentation::output_model::ShutterState::Closed,
+                shutter: crate::presentation::output_model::ShutterState::Open,
                 writes,
                 resets,
                 next_error,

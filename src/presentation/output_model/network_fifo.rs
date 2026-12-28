@@ -123,8 +123,8 @@ impl OutputModelAdapter for NetworkFifoAdapter {
         // `arm()` on an armed session ends the wait below without a change of
         // state. The slice is then still there, and what follows it is made to
         // continue from its end, so it goes out first, at its own rate: its
-        // dark points are a time. Not once the session is disarmed, although
-        // the driver may not have discarded it yet: it can be lit.
+        // dark points are a time. Nothing follows from a slice that was parked
+        // while disarmed.
         let kept = match source.cached_slice() {
             Some(slice) if ctx.is_armed => Some(slice.len()),
             _ => None,
@@ -149,19 +149,12 @@ impl OutputModelAdapter for NetworkFifoAdapter {
         let spin_start = ctx.clock.now();
         let desired_at_start = ctx.control.desired_state();
         loop {
-            // The driver takes the new frame once this slice is accepted.
-            if ctx.control.is_cut_requested() {
-                source.blank_cached();
-            }
-            let outcome = match source.cached_slice() {
-                Some(slice) => ctx.backend.try_write(pps, slice),
-                None => return StepOutcome::Continue,
+            let Some((_, outcome)) = super::write_cached(ctx, pps) else {
+                return StepOutcome::Continue;
             };
             match outcome {
                 Ok(WriteOutcome::Written) => {
-                    ctx.metrics.mark_write_success();
                     self.written_pps = Some(pps);
-                    source.commit_written(n, ctx.is_armed);
                     break;
                 }
                 Ok(WriteOutcome::WouldBlock) => {
@@ -199,11 +192,7 @@ impl OutputModelAdapter for NetworkFifoAdapter {
                             Error::disconnected("write stalled: continuous WouldBlock"),
                         );
                     }
-                    // Inlined `sleep_and_mark_activity`: `source` is still
-                    // borrowed from `ctx.source` for the next spin iteration,
-                    // so only field-disjoint accesses are allowed here.
-                    ctx.clock.sleep(Duration::from_micros(100));
-                    ctx.metrics.mark_loop_activity();
+                    ctx.sleep_and_mark_activity(Duration::from_micros(100));
                 }
                 Err(e) if e.is_stopped() => return StepOutcome::Stopped,
                 Err(e) if e.is_disconnected() => return super::report_loss(ctx, e),

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::backend::BackendKind;
-use crate::device::DacInfo;
+use crate::device::{DacInfo, OutputModel};
 use crate::error::{Error, Result};
 use crate::reconnect::{reconnect_backend_with_retry, ReconnectPolicy};
 use crate::session::{ControlMsg, SessionControl, SessionExit};
@@ -278,7 +278,7 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
                 &mut state.shutter_state,
             ));
         }
-        if let TransitionOutcome::Disconnected(cause) = handle_shutter_transition(
+        let lost = match handle_shutter_transition(
             &inputs.control,
             &mut state.handled_state,
             &mut state.shutter_state,
@@ -287,12 +287,38 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
             &mut *adapter,
             pps,
         ) {
+            TransitionOutcome::Continue => None,
+            TransitionOutcome::Opened => {
+                state.failed_opens = 0;
+                None
+            }
+            TransitionOutcome::OpenFailed(e) => {
+                // The other outputs are written to all the same, and those
+                // writes tell whether the device is still there.
+                let is_waited_for = inputs.backend.caps().output_model == OutputModel::BlockingFifo;
+                state.failed_opens += u32::from(is_waited_for);
+                if state.failed_opens >= MAX_FAILED_OPENS {
+                    log::error!(
+                        "output did not open {MAX_FAILED_OPENS} times in a row, disconnecting: {e}"
+                    );
+                    inputs.backend.abandon();
+                    Some(e)
+                } else {
+                    None
+                }
+            }
+            TransitionOutcome::Disconnected(cause) => Some(cause),
+        };
+        if let Some(cause) = lost {
             match reconnect(inputs, &mut *adapter, &mut state, cause) {
                 Ok(()) => continue,
                 Err(exit) => return Ok(exit),
             }
         }
-        let is_armed = inputs.control.is_armed();
+        // The state that was just carried out, not the newest one: what the
+        // application asked for since is looked at right before each write.
+        inputs.control.mark_handled(state.handled_state);
+        let is_armed = state.handled_state.is_armed();
 
         // The last error this step reported. Adapters report the error that
         // ends a connection through the sink just before returning
@@ -367,6 +393,14 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
     }
 }
 
+/// After this many failed commands in a row to open an output that is not
+/// written to until it is open, the connection is given up. Nothing else would
+/// notice that the device no longer answers.
+///
+/// One command can time out on a device that is fine. Each waits a second on a
+/// LaserCube USB, so after three it has not answered for three seconds.
+const MAX_FAILED_OPENS: u32 = 3;
+
 /// Loop-local mutable state threaded through the driver's reconnect path.
 struct LoopState {
     /// Confirmed state of the hardware shutter.
@@ -376,6 +410,8 @@ struct LoopState {
     /// Instant the last reconnect completed; gates the flapping-device backoff
     /// floor in `reconnect_backend_with_retry`.
     last_reconnect_at: Option<Instant>,
+    /// Commands to open the output that failed since one succeeded.
+    failed_opens: u32,
 }
 
 impl Default for LoopState {
@@ -384,6 +420,7 @@ impl Default for LoopState {
             shutter_state: ShutterState::Closed,
             handled_state: crate::session::DesiredState::initial(),
             last_reconnect_at: None,
+            failed_opens: 0,
         }
     }
 }
@@ -450,6 +487,7 @@ fn reconnect(
     // still run full rising preparation.
     state.handled_state = crate::session::DesiredState::initial();
     state.last_reconnect_at = Some(Instant::now());
+    state.failed_opens = 0;
     metrics.set_connected(true);
 
     source.on_reconnect(&info);
@@ -483,6 +521,10 @@ fn reconnect(
 #[derive(Debug)]
 enum TransitionOutcome {
     Continue,
+    /// The output was opened, and maybe closed again for a disarm meanwhile.
+    Opened,
+    /// The command to open the output failed.
+    OpenFailed(Error),
     /// The transition failed in a way that dropped the connection; carries
     /// the error that caused it.
     Disconnected(Error),
@@ -543,11 +585,12 @@ fn handle_shutter_transition(
 
     // Opening is permitted only for the exact generation whose rising
     // preparation completed. An error leaves hardware state unknown.
+    let mut outcome = TransitionOutcome::Continue;
     if desired.is_armed() && control.desired_state() == desired {
         if *shutter_state != ShutterState::Open {
-            *shutter_state = match backend.set_shutter(true) {
-                Ok(()) => ShutterState::Open,
-                Err(_) => ShutterState::Unknown,
+            (*shutter_state, outcome) = match backend.set_shutter(true) {
+                Ok(()) => (ShutterState::Open, TransitionOutcome::Opened),
+                Err(e) => (ShutterState::Unknown, TransitionOutcome::OpenFailed(e)),
             };
         }
         // Close a concurrent disarm even if the open command reported failure:
@@ -559,7 +602,7 @@ fn handle_shutter_transition(
         command_close(backend, shutter_state, false);
     }
 
-    TransitionOutcome::Continue
+    outcome
 }
 
 /// Close the shutter (best-effort) and return [`SessionExit::Stopped`].
@@ -670,6 +713,7 @@ mod lifecycle_tests {
         fn discard_cached(&mut self) {
             self.events.lock().unwrap().push("discard");
         }
+        fn blank_cached(&mut self) {}
         fn reserve_buf(&mut self, _: usize) {}
         fn on_reconnect(&mut self, _: &DacInfo) {}
         fn is_ended(&self) -> bool {

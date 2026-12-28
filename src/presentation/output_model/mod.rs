@@ -8,7 +8,7 @@
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::backend::BackendKind;
+use crate::backend::{BackendKind, WriteOutcome};
 use crate::buffer_estimate::BufferEstimator;
 use crate::device::DacInfo;
 use crate::error::Error;
@@ -318,6 +318,37 @@ pub(crate) trait OutputModelAdapter: Send {
     fn drain_and_blank(&mut self, ctx: &mut LoopCtx<'_>, _timeout: Duration) {
         blank_and_close_shutter(ctx);
     }
+}
+
+/// Write the source's cached slice at the rate it was made for, and commit it
+/// once it is accepted. Returns its length and the outcome, or `None` without a
+/// slice. Adapters write in no other way, also when they try again.
+///
+/// Making a slice, waiting for the device and waiting to try again all take
+/// time, in which the application can disarm or ask for a cut. This is the last
+/// look at that: the light is taken out, and the slice goes out dark along its
+/// path. It is not held back, so a caller that keeps changing its mind cannot
+/// leave the mirrors without points. After this the write is under way.
+pub(crate) fn write_cached(
+    ctx: &mut LoopCtx<'_>,
+    pps: u32,
+) -> Option<(usize, crate::error::Result<WriteOutcome>)> {
+    if ctx.control.is_ahead_of_driver() {
+        ctx.source.blank_cached();
+        ctx.backend.forget_color();
+    }
+    let slice = ctx.source.cached_slice()?;
+    let n = slice.len();
+    let outcome = if ctx.backend.is_frame_swap() {
+        ctx.backend.write_frame_after_ready(pps, slice)
+    } else {
+        ctx.backend.try_write(pps, slice)
+    };
+    if matches!(outcome, Ok(WriteOutcome::Written)) {
+        ctx.metrics.mark_write_success();
+        ctx.source.commit_written(n, ctx.is_armed);
+    }
+    Some((n, outcome))
 }
 
 /// Report that the connection was lost. The backend goes dark first: the

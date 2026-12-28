@@ -107,10 +107,11 @@ impl ChunkProducer {
         self.startup_blank_remaining = duration_to_points(self.startup_blank, pps);
     }
 
-    /// Disarm transition: clear the color delay line so stale colors don't
-    /// leak past a re-arm.
+    /// Disarm transition: clear the color delay line and what `RepeatLast`
+    /// repeats, so nothing from before shows after a re-arm.
     pub fn on_disarm(&mut self) {
         self.color_delay_line.reset();
+        self.last_chunk_len = 0;
     }
 
     fn invalidate(&mut self) {
@@ -158,6 +159,12 @@ impl ChunkProducer {
         self.color_delay_line
             .resize(duration_to_points(color_delay, pps));
         self.color_delay_line.apply(&mut self.buf[..n]);
+
+        // The delay line can still hold colours of a chunk that was made while
+        // armed. They would light up where the mirrors are parked.
+        if !is_armed {
+            blank_prefix(&mut self.buf[..n]);
+        }
     }
 
     /// Fill a range with the appropriate idle-policy fallback. Returns
@@ -286,6 +293,10 @@ impl FifoContentSource for ChunkProducer {
 
     fn discard_cached(&mut self) {
         self.invalidate();
+    }
+
+    fn blank_cached(&mut self) {
+        blank_prefix(&mut self.buf[..self.cached_len]);
     }
 
     fn reserve_buf(&mut self, n: usize) {

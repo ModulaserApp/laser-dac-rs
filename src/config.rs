@@ -312,6 +312,9 @@ impl StreamConfig {
 #[derive(Default)]
 pub enum IdlePolicy {
     /// Repeat the last chunk of points (underrun only; falls back to `Blank` when disarmed).
+    ///
+    /// A disarm forgets that chunk. After the next arm, an underrun is blank
+    /// until the producer has filled a chunk.
     RepeatLast,
     /// Output blanked points at the origin (laser off, scanners park at 0,0).
     #[default]
