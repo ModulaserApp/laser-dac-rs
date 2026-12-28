@@ -583,6 +583,19 @@ impl FifoBackend for AvbBackend {
         Ok(())
     }
 
+    fn forget_color(&mut self) {
+        self.resampler.change_carried(|point| {
+            *point = StreamPoint {
+                x: point.x,
+                y: point.y,
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                i: 0.0,
+            };
+        });
+    }
+
     fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> Result<WriteOutcome> {
         let runtime = self
             .runtime
@@ -1691,6 +1704,37 @@ mod tests {
         let lit = played.chunks(CHANNELS_XYRGBI).filter(|p| p[2] > 0.0);
         assert_eq!(lit.count(), 0);
         backend.disconnect().unwrap();
+    }
+
+    /// Between the last lit point and the first dark one lie samples of both.
+    #[test]
+    fn no_sample_after_the_light_is_taken_out_is_lit() {
+        let play = |forgets: bool| {
+            let engine = Arc::new(FakeAudioEngine::new(6));
+            engine.paused.store(true, Ordering::Release);
+            let mut backend =
+                AvbBackend::with_engine_for_test("MOTU AVB Main".to_string(), 0, engine);
+            backend.connect().unwrap();
+            let lit = vec![LaserPoint::new(0.5, 0.5, u16::MAX, 0, 0, u16::MAX); 50];
+            backend.try_write_points(30_000, &lit).unwrap();
+            let runtime = Arc::clone(backend.runtime.as_ref().unwrap());
+            while runtime.pop_point().is_some() {}
+            if forgets {
+                backend.forget_color();
+            }
+            let dark = vec![LaserPoint::blanked(0.45, 0.5); 50];
+            backend.try_write_points(30_000, &dark).unwrap();
+            let played: Vec<_> = std::iter::from_fn(|| runtime.pop_point()).collect();
+            backend.disconnect().unwrap();
+            played
+        };
+        let (blended, dark) = (play(false), play(true));
+        assert!(blended[0].r > 0.5);
+        assert!(dark
+            .iter()
+            .all(|p| (p.r, p.g, p.b, p.i) == (0.0, 0.0, 0.0, 0.0)));
+        let path = |played: &[StreamPoint]| played.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        assert_eq!(path(&blended), path(&dark), "the position runs on");
     }
 
     #[test]

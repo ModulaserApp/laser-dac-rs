@@ -28,7 +28,7 @@ use crate::backend::{BackendKind, WriteOutcome};
 use crate::device::DacInfo;
 
 use super::super::content_source::ContentSourceKind;
-use super::{close_if_disarmed, LoopCtx, OutputModelAdapter, StepOutcome};
+use super::{close_if_disarmed, LoopCtx, OutputModelAdapter, ShutterState, StepOutcome};
 
 /// Points per blocking write. 512 = 8 × the LaserDock bulk packet (64) and
 /// ≈17ms at 30kpps — comfortably above the ring drain rate (no underruns) while
@@ -62,10 +62,11 @@ impl BlockingFifoAdapter {
 
 impl OutputModelAdapter for BlockingFifoAdapter {
     fn step(&mut self, ctx: &mut LoopCtx<'_>) -> StepOutcome {
-        // Disarmed: output is disabled and the device drains nothing, so a
-        // blocking write would wedge. Idle (processing control messages) until
-        // re-armed.
-        if !ctx.is_armed {
+        // While output is disabled the device drains nothing, so a blocking
+        // write would wedge. Idle (processing control messages) until the
+        // driver has cleared the ring and opened the output. An armed session
+        // is not enough: a disarm in the middle of that puts it off.
+        if !ctx.is_armed || *ctx.shutter_open != ShutterState::Open {
             if let Err(stopped) = ctx.sleep_with_control_check(IDLE_SLEEP) {
                 return stopped;
             }
@@ -316,7 +317,7 @@ mod tests {
                 control,
                 rx,
                 metrics,
-                shutter: crate::presentation::output_model::ShutterState::Closed,
+                shutter: crate::presentation::output_model::ShutterState::Open,
                 writes,
                 resets,
                 next_error,

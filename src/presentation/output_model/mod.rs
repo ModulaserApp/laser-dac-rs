@@ -335,6 +335,7 @@ pub(crate) fn write_cached(
 ) -> Option<(usize, crate::error::Result<WriteOutcome>)> {
     if ctx.control.is_ahead_of_driver() {
         ctx.source.blank_cached();
+        ctx.backend.forget_color();
     }
     let slice = ctx.source.cached_slice()?;
     let n = slice.len();

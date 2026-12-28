@@ -209,7 +209,7 @@ impl SlicePipeline {
         // idle-blank point (park position under `IdlePolicy::Park`, origin
         // otherwise) — see `PresentationEngine::idle_blank`. No extra handling
         // needed here.
-        apply_blanking(
+        let blanked = apply_blanking(
             is_armed,
             &mut self.startup_blank_remaining,
             &mut self.buf[..n],
@@ -233,7 +233,7 @@ impl SlicePipeline {
                 );
             }
         }
-        self.keep_dark(n, is_armed);
+        self.keep_dark(blanked);
 
         self.cached_len = n;
         self.cached = true;
@@ -241,14 +241,10 @@ impl SlicePipeline {
     }
 
     /// Last of all: the color delay and the output filter may carry light over
-    /// from the slice before, into the way of a cut or into a slice for a
-    /// disarmed session.
-    fn keep_dark(&mut self, n: usize, is_armed: bool) {
-        let dark = if is_armed {
-            self.engine.dark_prefix()
-        } else {
-            n
-        };
+    /// from the slice before, into the way of a cut or into the points that
+    /// were `blanked`.
+    fn keep_dark(&mut self, blanked: usize) {
+        let dark = blanked.max(self.engine.dark_prefix());
         blank_prefix(&mut self.buf[..dark]);
     }
 
@@ -272,7 +268,7 @@ impl SlicePipeline {
             n
         };
 
-        apply_blanking(
+        let blanked = apply_blanking(
             is_armed,
             &mut self.startup_blank_remaining,
             &mut self.buf[..n],
@@ -294,7 +290,7 @@ impl SlicePipeline {
                 },
             );
         }
-        self.keep_dark(n, is_armed);
+        self.keep_dark(blanked);
 
         self.cached_len = n;
         self.cached = true;
@@ -465,19 +461,21 @@ impl FrameContentSource for SlicePipeline {
 }
 
 /// Apply disarm blanking and startup blanking to a buffer.
+/// Returns how many points it made dark, from the start.
 fn apply_blanking(
     is_armed: bool,
     startup_blank_remaining: &mut usize,
     buffer: &mut [LaserPoint],
     idle_policy: &IdlePolicy,
-) {
+) -> usize {
     if !is_armed {
         buffer.fill(park_point(idle_policy));
-    } else if *startup_blank_remaining > 0 {
-        let blank_count = buffer.len().min(*startup_blank_remaining);
-        blank_prefix(&mut buffer[..blank_count]);
-        *startup_blank_remaining -= blank_count;
+        return buffer.len();
     }
+    let blank_count = buffer.len().min(*startup_blank_remaining);
+    blank_prefix(&mut buffer[..blank_count]);
+    *startup_blank_remaining -= blank_count;
+    blank_count
 }
 
 #[cfg(test)]

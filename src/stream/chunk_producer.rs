@@ -107,10 +107,11 @@ impl ChunkProducer {
         self.startup_blank_remaining = duration_to_points(self.startup_blank, pps);
     }
 
-    /// Disarm transition: clear the color delay line so stale colors don't
-    /// leak past a re-arm.
+    /// Disarm transition: clear the color delay line and what `RepeatLast`
+    /// repeats, so nothing from before shows after a re-arm.
     pub fn on_disarm(&mut self) {
         self.color_delay_line.reset();
+        self.last_chunk_len = 0;
     }
 
     fn invalidate(&mut self) {

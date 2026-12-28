@@ -2,8 +2,8 @@
 //! which replaces the frame that is playing before its end, and `disarm`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::backend::{BackendKind, DacBackend, FifoBackend, FrameSwapBackend, WriteOutcome};
@@ -24,7 +24,7 @@ use crate::presentation::output_model::{
 use crate::presentation::slice_pipeline::SlicePipeline;
 use crate::presentation::{
     duration_to_points, Frame, FrameSession, FrameSessionConfig, FrameSessionMetrics, OutputFilter,
-    OutputFilterContext, OutputResetReason, TransitionFn, TransitionPlan,
+    OutputFilterContext, TransitionFn, TransitionPlan,
 };
 use crate::session::{ControlMsg, SessionControl};
 use crate::stream::chunk_producer::ChunkProducer;
@@ -542,8 +542,9 @@ fn a_parked_chunk_is_dark_whatever_the_filter_still_holds() {
 }
 
 /// A fingerprint of what the library made of random frames, rates, delays,
-/// slice sizes and arm changes before it could cut (0.14.3). Of a slice made
-/// while disarmed only the path counts: 0.14.3 could let light into it.
+/// slice sizes and arm changes before it could cut (0.14.3). Of points that
+/// have to be dark, while disarmed and right after an arm, only the path counts:
+/// 0.14.3 could let light into them.
 #[test]
 fn output_without_a_cut_is_what_it_always_was() {
     let mut random = 0x9e37_79b9_7f4a_7c15_u64;
@@ -574,6 +575,7 @@ fn output_without_a_cut_is_what_it_always_was() {
         };
         let mut pipeline = pipeline(travel, Duration::ZERO, round % 2 == 0);
         let swap = round % 4 == 0;
+        let mut startup = 0;
         for _ in 0..200 {
             let pps = [7_000, 30_000, 100_000][next(3) as usize];
             match next(6) {
@@ -588,7 +590,10 @@ fn output_without_a_cut_is_what_it_always_was() {
                     pipeline.set_pending(Frame::new(frame.collect()));
                 }
                 2 => pipeline.set_color_delay(Duration::from_micros(next(900))),
-                3 => pipeline.arm_startup_blank(next(40) as usize),
+                3 => {
+                    startup = next(40) as usize;
+                    pipeline.arm_startup_blank(startup);
+                }
                 _ => {}
             }
             let armed = next(8) != 0;
@@ -597,18 +602,21 @@ fn output_without_a_cut_is_what_it_always_was() {
             } else {
                 pipeline.produce_fifo_chunk(1 + next(1200) as usize, pps, armed)
             };
-            if armed {
-                count(made);
+            let dark = if armed {
+                startup.min(made.len())
             } else {
-                let path = made.iter().map(|p| LaserPoint::blanked(p.x, p.y));
-                count(&path.collect::<Vec<_>>());
-            }
+                made.len()
+            };
+            startup -= if armed { dark } else { 0 };
+            let path = made[..dark].iter().map(|p| LaserPoint::blanked(p.x, p.y));
+            count(&path.collect::<Vec<_>>());
+            count(&made[dark..]);
             if next(10) == 0 {
                 FifoContentSource::on_disarm(&mut pipeline);
             }
         }
     }
-    assert_eq!(print, 1_170_615_738_199_856_410);
+    assert_eq!(print, 14_264_513_667_055_815_574);
 }
 
 fn caps(output_model: OutputModel) -> DacCapabilities {
@@ -644,16 +652,14 @@ impl Stops {
     }
 }
 
+/// It does not forget the points that it holds back at a reset, which a filter
+/// should.
 struct SteppedFilter(Stops, Late);
 
 impl OutputFilter for SteppedFilter {
     fn filter(&mut self, points: &mut [LaserPoint], context: &OutputFilterContext) {
         self.1.filter(points, context);
         self.0.at(At::Composed);
-    }
-
-    fn reset(&mut self, _: OutputResetReason) {
-        self.1 = Late::by(self.1 .0.len());
     }
 }
 
@@ -925,6 +931,7 @@ struct RefusedOnce {
     control_rx: mpsc::Receiver<ControlMsg>,
     /// The refused write, then the taken ones.
     writes: Writes,
+    forgot: Arc<AtomicUsize>,
 }
 
 type Answer = Box<dyn FnMut(u32, &[LaserPoint]) -> WriteOutcome + Send>;
@@ -934,6 +941,9 @@ struct Scripted {
     caps: DacCapabilities,
     estimator: SoftwareDecayEstimator,
     answer: Answer,
+    shutter: Box<dyn FnMut(bool) -> DacResult<()> + Send>,
+    /// How often it was told to forget the last color.
+    forgot: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -941,16 +951,27 @@ impl Scripted {
         caps: DacCapabilities,
         answer: impl FnMut(u32, &[LaserPoint]) -> WriteOutcome + Send + 'static,
     ) -> BackendKind {
-        let is_frame = caps.output_model == OutputModel::UsbFrameSwap;
-        let device = Box::new(Self {
+        Self::new(caps, answer).into_backend()
+    }
+
+    fn new(
+        caps: DacCapabilities,
+        answer: impl FnMut(u32, &[LaserPoint]) -> WriteOutcome + Send + 'static,
+    ) -> Self {
+        Self {
             caps,
             estimator: SoftwareDecayEstimator::new(),
             answer: Box::new(answer),
-        });
-        if is_frame {
-            BackendKind::frame_swap(device).unwrap()
+            shutter: Box::new(|_| Ok(())),
+            forgot: Arc::default(),
+        }
+    }
+
+    fn into_backend(self) -> BackendKind {
+        if self.caps.output_model == OutputModel::UsbFrameSwap {
+            BackendKind::frame_swap(Box::new(self)).unwrap()
         } else {
-            BackendKind::fifo(device).unwrap()
+            BackendKind::fifo(Box::new(self)).unwrap()
         }
     }
 }
@@ -974,8 +995,8 @@ impl DacBackend for Scripted {
     fn stop(&mut self) -> DacResult<()> {
         Ok(())
     }
-    fn set_shutter(&mut self, _open: bool) -> DacResult<()> {
-        Ok(())
+    fn set_shutter(&mut self, open: bool) -> DacResult<()> {
+        (self.shutter)(open)
     }
 }
 
@@ -985,6 +1006,9 @@ impl FifoBackend for Scripted {
     }
     fn estimator(&self) -> &dyn BufferEstimator {
         &self.estimator
+    }
+    fn forget_color(&mut self) {
+        self.forgot.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1012,7 +1036,7 @@ impl RefusedOnce {
         let writes = Writes::default();
         let (handle, log) = (control.clone(), Arc::clone(&writes));
         let mut meanwhile = Some(meanwhile);
-        let backend = Scripted::backend(caps(model), move |pps, points| {
+        let device = Scripted::new(caps(model), move |pps, points| {
             log.lock().unwrap().push((pps, points.to_vec()));
             match meanwhile.take() {
                 Some(meanwhile) => {
@@ -1022,6 +1046,8 @@ impl RefusedOnce {
                 None => WriteOutcome::Written,
             }
         });
+        let forgot = Arc::clone(&device.forgot);
+        let backend = device.into_backend();
         // The delay and the filter both hold light back from slice to slice.
         let mut pipeline = pipeline(holding_travel(), Duration::from_micros(300), true);
         pipeline.set_pending(long_red_frame());
@@ -1032,6 +1058,7 @@ impl RefusedOnce {
             control,
             control_rx,
             writes,
+            forgot,
         }
     }
 
@@ -1053,7 +1080,7 @@ impl RefusedOnce {
             control: &self.control,
             control_rx: &self.control_rx,
             metrics: &FrameSessionMetrics::new(true),
-            shutter_open: &mut ShutterState::Closed,
+            shutter_open: &mut ShutterState::Open,
             error_sink: &mut |_| {},
             target_buffer: Duration::from_millis(20),
             pps,
@@ -1096,6 +1123,9 @@ fn a_refused_slice_does_not_go_out_lit_after_a_disarm() {
             std::thread::sleep(Duration::from_millis(20));
             dac.step(30_000, true);
             assert_second_write_is_dark(&dac.writes, &format!("{model:?}"));
+            // A frame-swap device plays what it is given and nothing between.
+            let forgot = usize::from(model != OutputModel::UsbFrameSwap);
+            assert_eq!(dac.forgot.load(Ordering::SeqCst), forgot, "{model:?}");
         }
     }
 }
@@ -1164,7 +1194,7 @@ fn a_refused_chunk_of_a_stream_does_not_go_out_lit_after_a_disarm() {
                     control: &control,
                     control_rx: &control_rx,
                     metrics: &FrameSessionMetrics::new(true),
-                    shutter_open: &mut ShutterState::Closed,
+                    shutter_open: &mut ShutterState::Open,
                     error_sink: &mut |_| {},
                     target_buffer: Duration::from_millis(20),
                     pps: 30_000,
@@ -1206,6 +1236,105 @@ fn a_parked_chunk_of_a_stream_is_dark_whatever_the_delay_still_holds() {
     assert!(parked
         .iter()
         .all(|p| is_dark(p) && (p.x, p.y) == (0.0, 0.0)));
+}
+
+/// What an application gave before a disarm is not what it wants after the arm.
+#[test]
+fn a_stream_does_not_repeat_points_from_before_a_disarm() {
+    let (control_tx, _control_rx) = mpsc::channel();
+    let control = SessionControl::new(control_tx, Duration::ZERO, 30_000);
+    let mut is_first = true;
+    let mut stream = ChunkProducer::new(
+        move |_, points| {
+            points.fill(red(0.5, 0.5));
+            match std::mem::take(&mut is_first) {
+                true => ChunkResult::Filled(points.len()),
+                false => ChunkResult::Starved,
+            }
+        },
+        control,
+        IdlePolicy::RepeatLast,
+        Duration::ZERO,
+        0,
+        Arc::default(),
+    );
+    for _ in 0..2 {
+        assert!(!stream.produce_chunk(20, 30_000, true).iter().any(is_dark));
+        stream.commit_written(20, true);
+    }
+    stream.on_disarm();
+    assert!(stream.produce_chunk(20, 30_000, true).iter().all(is_dark));
+}
+
+/// The ring of this output takes nothing while the output is off, so a write
+/// would wait there until it is given up. The application changes its mind once
+/// more while the driver closes or opens the output.
+#[test]
+fn a_blocking_output_is_only_written_to_while_it_is_on() {
+    for (at_open, act, first_open_fails) in [
+        (false, DISARMS[0], false),
+        (false, DISARMS[1], false),
+        (true, DISARMS[0], false),
+        (true, DISARMS[1], false),
+        (true, DISARMS[0], true),
+    ] {
+        let control: Arc<OnceLock<SessionControl>> = Arc::default();
+        let is_on = Arc::new(AtomicBool::new(false));
+        let (on, off) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // A write, in which it disarms and arms; then the command; then done.
+        let acts = Arc::new(AtomicUsize::new(0));
+
+        let (handle, open, asked) = (control.clone(), is_on.clone(), acts.clone());
+        let (while_on, while_off) = (on.clone(), off.clone());
+        let mut device = Scripted::new(caps(OutputModel::BlockingFifo), move |_, _| {
+            let count = match open.load(Ordering::SeqCst) {
+                true => &while_on,
+                false => &while_off,
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            if asked.load(Ordering::SeqCst) == 0 {
+                asked.store(1, Ordering::SeqCst);
+                DISARMS[1](handle.get().unwrap());
+            }
+            WriteOutcome::Written
+        });
+        let (handle, open, asked) = (control.clone(), is_on.clone(), acts.clone());
+        let mut fails = first_open_fails;
+        device.shutter = Box::new(move |opens| {
+            if opens && std::mem::take(&mut fails) {
+                return Err(crate::error::Error::invalid_config("it stays off"));
+            }
+            open.fetch_and(opens, Ordering::SeqCst);
+            if opens == at_open && asked.load(Ordering::SeqCst) == 1 {
+                asked.store(2, Ordering::SeqCst);
+                act(handle.get().unwrap());
+            }
+            open.store(opens, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let config = FrameSessionConfig::new(30_000);
+        let session = FrameSession::start(device.into_backend(), config, None).unwrap();
+        assert!(control.set(session.control()).is_ok());
+        session.send_frame(new_frame());
+        session.control().arm().unwrap();
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(started.elapsed() < Duration::from_secs(10), "it goes on");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for(&|| acts.load(Ordering::SeqCst) == 2);
+        session.control().arm().unwrap();
+        let before = on.load(Ordering::SeqCst);
+        wait_for(&|| on.load(Ordering::SeqCst) > before);
+        let off = off.load(Ordering::SeqCst);
+        assert_eq!(
+            off, 0,
+            "during open: {at_open}, first fails: {first_open_fails}"
+        );
+    }
 }
 
 /// Every place where a session can be between the moment it read the armed
@@ -1351,10 +1480,14 @@ fn an_application_that_disarms_and_arms_all_the_time_gets_dark_points() {
     }
 }
 
-/// The same from a thread that never pauses.
+/// The same from a thread that never pauses. A blocking output is left alone
+/// while it is off, and may be off all the time then.
 #[test]
 fn a_storm_of_disarms_and_arms_does_not_stop_the_writes() {
     for model in MODELS {
+        if model == OutputModel::BlockingFifo {
+            continue;
+        }
         let writes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&writes);
         let backend = Scripted::backend(caps(model.clone()), move |_, _| {
@@ -1436,6 +1569,36 @@ fn a_slice_for_a_disarmed_session_is_dark_after_the_delay_and_the_filter() {
         assert!(make(true).iter().any(|p| p.r > 0));
         assert!(make(false).iter().all(is_dark), "frame swap: {swap}");
         assert!(make(false).iter().all(is_dark), "frame swap: {swap}");
+    }
+}
+
+/// The filter still holds the last two points of the old picture, and lets them
+/// out at the start of what comes after the arm.
+#[test]
+fn the_startup_blanking_is_dark_after_the_filter_too() {
+    for (swap, slice) in [(false, 20), (false, 100), (true, 0)] {
+        let mut pipeline = pipeline(holding_travel(), Duration::ZERO, true);
+        pipeline.set_pending(long_red_frame());
+        let mut make = |startup: Option<usize>| {
+            if let Some(points) = startup {
+                FifoContentSource::on_disarm(&mut pipeline);
+                pipeline.arm_startup_blank(points);
+            }
+            let made = if swap {
+                pipeline.produce_frame_swap(30_000, true).to_vec()
+            } else {
+                pipeline.produce_fifo_chunk(slice, 30_000, true).to_vec()
+            };
+            FifoContentSource::commit_written(&mut pipeline, 0, true);
+            made
+        };
+        make(None);
+        assert!(make(None).last().unwrap().r > 0);
+        let mut after = make(Some(30));
+        after.extend(make(None));
+        let lit = after.iter().position(|p| !is_dark(p));
+        // Two later than the blanking ends, because of the filter.
+        assert_eq!(lit, Some(32), "frame swap: {swap}, slices of {slice}");
     }
 }
 
@@ -1572,7 +1735,7 @@ fn a_cut_ends_the_wait_for_a_timed_packet() {
         control: &control,
         control_rx: &control_rx,
         metrics: &FrameSessionMetrics::new(true),
-        shutter_open: &mut ShutterState::Closed,
+        shutter_open: &mut ShutterState::Open,
         error_sink: &mut |_| {},
         target_buffer: Duration::ZERO,
         pps: 30_000,
@@ -1635,7 +1798,7 @@ fn outputs_that_are_left_alone_write_what_they_always_did() {
             }
         }
     }
-    assert_eq!(print, 7_248_307_217_623_292_000);
+    assert_eq!(print, 5_050_142_571_717_849_605);
 }
 
 fn written_when_left_alone(
@@ -1665,14 +1828,19 @@ fn written_when_left_alone(
     let control = SessionControl::new(control_tx, delay, 100_000);
     let mut pipeline = pipeline(holding_travel(), delay, has_filter);
     let mut colors = Dice::new(17 + seed);
+    // Without one, 0.14.3 repeated points from before the last disarm.
+    let gives_a_chunk = Arc::new(AtomicBool::new(true));
+    let must_give = Arc::clone(&gives_a_chunk);
     let mut stream = ChunkProducer::new(
         move |_, points| {
-            let made = points.len() - colors.roll(4) as usize;
+            let is_first = must_give.swap(false, Ordering::SeqCst);
+            let missing = colors.roll(4) as usize;
+            let made = points.len() - if is_first { 0 } else { missing };
             for (i, point) in points[..made].iter_mut().enumerate() {
                 *point = colors.point(i);
             }
             match colors.roll(9) {
-                0 => ChunkResult::Starved,
+                0 if !is_first => ChunkResult::Starved,
                 _ => ChunkResult::Filled(made),
             }
         },
@@ -1688,6 +1856,7 @@ fn written_when_left_alone(
     for step in 0..600 {
         if step % 40 == 0 {
             is_armed = !is_armed;
+            gives_a_chunk.store(true, Ordering::SeqCst);
             let source: &mut dyn FifoContentSource = match is_stream {
                 true => &mut stream,
                 false => &mut pipeline,
@@ -1719,7 +1888,7 @@ fn written_when_left_alone(
             control: &control,
             control_rx: &control_rx,
             metrics: &FrameSessionMetrics::new(true),
-            shutter_open: &mut ShutterState::Closed,
+            shutter_open: &mut ShutterState::Open,
             error_sink: &mut |_| {},
             target_buffer: Duration::from_millis(20),
             pps: 100_000,

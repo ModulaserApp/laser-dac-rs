@@ -141,6 +141,14 @@ pub trait FifoBackend: DacBackend {
     fn reset_device_buffer(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Forget the color of the last written points, not their position.
+    ///
+    /// Called right before a write whose light was taken out, because the
+    /// session was disarmed or its frame was cut short. A backend that makes
+    /// points in between those it is given (AVB) would otherwise blend the last
+    /// lit one into the first dark one. The default is a no-op.
+    fn forget_color(&mut self) {}
 }
 
 // =============================================================================
@@ -413,6 +421,13 @@ impl BackendKind {
         match &mut self.inner {
             BackendVariant::Fifo(b) => b.reset_device_buffer(),
             BackendVariant::FrameSwap(_) => Ok(()),
+        }
+    }
+
+    /// See [`FifoBackend::forget_color`].
+    pub(crate) fn forget_color(&mut self) {
+        if let BackendVariant::Fifo(b) = &mut self.inner {
+            b.forget_color();
         }
     }
 
