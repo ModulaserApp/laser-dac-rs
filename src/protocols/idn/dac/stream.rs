@@ -110,8 +110,19 @@ const STARTUP_LEAD_US: u64 = 30_000;
 /// accumulator — resuming from the frozen timestamp would emit chunks stamped
 /// far in the past. When the gap since the last DATA send exceeds
 /// `max(2 * last_chunk_duration, REANCHOR_MIN_GAP_US)` the accumulator is
-/// re-anchored to the wall clock.
+/// re-anchored to the wall clock. It never moves back: if the last DATA was sent
+/// further ahead of time than the gap, the accumulator simply goes on.
 const REANCHOR_MIN_GAP_US: u64 = 50_000;
+
+/// How much of a frame [`Stream::write_wave_while`] sent.
+pub(crate) struct PartialWrite {
+    /// Sequence number of the first datagram, if it was sent.
+    pub(crate) first_seq: Option<u16>,
+    /// Points handed to the network, from the start of the frame.
+    pub(crate) points: usize,
+    /// Whether every datagram that was tried could be sent.
+    pub(crate) ok: bool,
+}
 
 /// A streaming connection to an IDN server.
 pub struct Stream {
@@ -587,10 +598,16 @@ impl Stream {
     /// Send the remaining points of a **Wave**-mode frame as independent
     /// chunks, each with its own sample chunk header.
     fn write_frame_continuation<P: Point>(&mut self, points: &[P]) -> Result<()> {
-        if points.is_empty() {
-            return Ok(());
+        let mut sent = 0;
+        while sent < points.len() {
+            sent += self.write_continuation_packet(&points[sent..])?;
         }
+        Ok(())
+    }
 
+    /// Send the next datagram of a **Wave**-mode frame of which `points` remain.
+    /// Returns how many of them it carried.
+    fn write_continuation_packet<P: Point>(&mut self, points: &[P]) -> Result<usize> {
         let bytes_per_sample = P::SIZE_BYTES;
 
         let content_id = IDNFLG_CONTENTID_CHANNELMSG | self.channel_id();
@@ -668,12 +685,7 @@ impl Stream {
         self.points_since_anchor = points_after;
         self.last_chunk_duration_us = duration_us as u64;
 
-        // Continue with remaining points
-        if points_to_send < points.len() {
-            self.write_frame_continuation(&points[points_to_send..])?;
-        }
-
-        Ok(())
+        Ok(points_to_send)
     }
 
     /// Write a frame of points to the DAC and request acknowledgment.
@@ -719,6 +731,61 @@ impl Stream {
         }
 
         Ok(ack)
+    }
+
+    /// Write a **Wave**-mode frame like [`write_frame`](Self::write_frame), but
+    /// ask `proceed` before every datagram and stop when it says no.
+    ///
+    /// With `request_ack` the first datagram requests an acknowledgment. This
+    /// does not wait for it: pass the returned sequence number to
+    /// [`recv_acknowledge_of`](Self::recv_acknowledge_of).
+    pub(crate) fn write_wave_while<P: Point>(
+        &mut self,
+        points: &[P],
+        request_ack: bool,
+        proceed: &mut dyn FnMut() -> bool,
+    ) -> PartialWrite {
+        let mut write = PartialWrite {
+            first_seq: None,
+            points: 0,
+            ok: true,
+        };
+        if points.is_empty() || !proceed() {
+            return write;
+        }
+
+        let mut padded = Vec::new();
+        let command = if request_ack {
+            IDNCMD_RT_CNLMSG_ACKREQ
+        } else {
+            IDNCMD_RT_CNLMSG
+        };
+        let first = self
+            .prepare_points(points, &mut padded)
+            .and_then(|all| Ok((all, self.build_and_send_first_packet(all, command)?)));
+        let Ok((all, (first_seq, mut sent))) = first else {
+            write.ok = false;
+            return write;
+        };
+        write.first_seq = Some(first_seq);
+        while sent < all.len() && proceed() {
+            match self.write_continuation_packet(&all[sent..]) {
+                Ok(more) => sent += more,
+                Err(_) => {
+                    write.ok = false;
+                    break;
+                }
+            }
+        }
+        // Padding repeats the last point, so it does not count.
+        write.points = sent.min(points.len());
+        write
+    }
+
+    /// How far the timestamp of the next chunk lies in the future.
+    pub(crate) fn ahead_of_time(&self) -> Duration {
+        Duration::from_micros(self.current_timestamp_us())
+            .saturating_sub(self.connect_time.elapsed())
     }
 
     /// Validate inputs, pad points if needed, and update pre-frame state.
@@ -768,7 +835,7 @@ impl Stream {
                 let gap_us = last.elapsed().as_micros() as u64;
                 let threshold = (2 * self.last_chunk_duration_us).max(REANCHOR_MIN_GAP_US);
                 if gap_us > threshold {
-                    self.timestamp_anchor_us = elapsed_us;
+                    self.timestamp_anchor_us = elapsed_us.max(self.current_timestamp_us());
                     self.points_since_anchor = 0;
                     self.anchor_pps = self.scan_speed.max(1);
                 }
@@ -918,6 +985,19 @@ impl Stream {
         }
 
         Ok(ack)
+    }
+
+    /// Receive the next acknowledgment for any of the packets `seqs`, and return
+    /// that packet's sequence number.
+    pub(crate) fn recv_acknowledge_of(&mut self, seqs: &[u16], timeout: Duration) -> Result<u16> {
+        let len = self.recv_matching(timeout, IDNCMD_RT_ACKNOWLEDGE, |seq| seqs.contains(&seq))?;
+        let mut cursor = &self.recv_buffer[..len];
+        let header: PacketHeader = cursor.read_bytes()?;
+        let ack: AcknowledgeResponse = self.parse_response(len)?;
+        match ResponseError::from_ack_code(ack.result_code) {
+            Some(error) => Err(CommunicationError::Response(error)),
+            None => Ok(header.sequence),
+        }
     }
 
     /// Send a ping request and measure round-trip time (spec section 3.1).
@@ -1167,7 +1247,7 @@ impl Stream {
         expected_cmd: u8,
         expected_seq: u16,
     ) -> Result<PacketHeader> {
-        let len = self.recv_matching(timeout, expected_cmd, expected_seq)?;
+        let len = self.recv_matching(timeout, expected_cmd, |seq| seq == expected_seq)?;
         let mut cursor = &self.recv_buffer[..len];
         let header: PacketHeader = cursor.read_bytes()?;
         Ok(header)
@@ -1180,8 +1260,12 @@ impl Stream {
         expected_cmd: u8,
         expected_seq: u16,
     ) -> Result<T> {
-        let len = self.recv_matching(timeout, expected_cmd, expected_seq)?;
+        let len = self.recv_matching(timeout, expected_cmd, |seq| seq == expected_seq)?;
+        self.parse_response(len)
+    }
 
+    /// Parse the body of the response in the first `len` bytes of `recv_buffer`.
+    fn parse_response<T: ReadFromBytes + SizeBytes>(&self, len: usize) -> Result<T> {
         if len < PacketHeader::SIZE_BYTES + T::SIZE_BYTES {
             return Err(CommunicationError::Protocol(ProtocolError::BufferTooSmall));
         }
@@ -1192,7 +1276,7 @@ impl Stream {
         Ok(response)
     }
 
-    /// Receive datagrams until one matches `expected_cmd` + `expected_seq`,
+    /// Receive datagrams until one matches `expected_cmd` and `accept_seq`,
     /// discarding stale or non-matching datagrams, until the deadline.
     ///
     /// Because responses arrive on the same socket that carries the outgoing
@@ -1204,7 +1288,7 @@ impl Stream {
         &mut self,
         timeout: Duration,
         expected_cmd: u8,
-        expected_seq: u16,
+        accept_seq: impl Fn(u16) -> bool,
     ) -> Result<usize> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1225,14 +1309,13 @@ impl Stream {
                 Err(_) => continue,
             };
 
-            if header.command != expected_cmd || header.sequence != expected_seq {
+            if header.command != expected_cmd || !accept_seq(header.sequence) {
                 trace!(
                     "IDN stream: discarding non-matching datagram (cmd=0x{:02x} seq={}, \
-                     want cmd=0x{:02x} seq={})",
+                     want cmd=0x{:02x})",
                     header.command,
                     header.sequence,
                     expected_cmd,
-                    expected_seq,
                 );
                 continue;
             }
@@ -2220,5 +2303,109 @@ mod tests {
             .expect("should skip the stale datagram and match the ping response");
         assert_eq!(header.command, IDNCMD_PING_RESPONSE);
         assert_eq!(header.sequence, 7);
+    }
+
+    /// Every waiting datagram, as its length and its last point.
+    fn received(server: &UdpSocket) -> Vec<(usize, PointXyrgbi)> {
+        server
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut buf = [0; 2048];
+        std::iter::from_fn(|| {
+            let len = server.recv(&mut buf).ok()?;
+            let last = (&buf[len - XYRGBI_SAMPLE_SIZE..len]).read_bytes().unwrap();
+            Some((len, last))
+        })
+        .collect()
+    }
+
+    fn numbered(n: usize) -> Vec<PointXyrgbi> {
+        (0..n)
+            .map(|i| PointXyrgbi::new(i as i16, 0, 255, 255, 255, 255))
+            .collect()
+    }
+
+    #[test]
+    fn write_wave_while_splits_a_frame_like_write_frame() {
+        for size in [1, 19, 20, 176, 179, 180, 500, 3_000] {
+            let points = numbered(size);
+            let (mut stream, server) = connected_stream();
+            stream.write_frame(&points).unwrap();
+            let expected = received(&server);
+
+            let (mut stream, server) = connected_stream();
+            let write = stream.write_wave_while(&points, false, &mut || true);
+            assert!(write.ok);
+            assert_eq!(write.points, size);
+            assert_eq!(received(&server), expected, "{size} points");
+        }
+    }
+
+    /// Start and end time of the next waiting datagram.
+    fn received_times(server: &UdpSocket) -> (u32, u32) {
+        let mut buf = [0; 2048];
+        server.recv(&mut buf).unwrap();
+        let (_, message) = read_headers(&buf);
+        let config = if message.content_id & IDNFLG_CONTENTID_CONFIG_LSTFRG != 0 {
+            4 + 4 * buf[12] as usize
+        } else {
+            0
+        };
+        let duration = &buf[12 + config..16 + config];
+        let duration = u32::from_be_bytes([0, duration[1], duration[2], duration[3]]);
+        (message.timestamp, message.timestamp + duration)
+    }
+
+    /// Light can be sent ahead of time. After a gap that is shorter than that,
+    /// the clock is still behind the last timestamp.
+    #[test]
+    fn timestamps_do_not_go_back_after_a_gap() {
+        let (mut stream, server) = connected_stream();
+        stream.set_scan_speed(1_000);
+        stream.write_frame(&numbered(150)).unwrap();
+        let (_, end) = received_times(&server);
+        std::thread::sleep(Duration::from_millis(60));
+        // Another gap than two chunks: this one counts as short.
+        stream.last_chunk_duration_us = 0;
+        stream.write_frame(&numbered(20)).unwrap();
+        let (start, _) = received_times(&server);
+        assert_eq!(start, end);
+    }
+
+    #[test]
+    fn timestamps_follow_the_clock_after_a_gap() {
+        let (mut stream, server) = connected_stream();
+        stream.write_frame(&numbered(100)).unwrap();
+        let (_, end) = received_times(&server);
+        std::thread::sleep(Duration::from_millis(60));
+        let before = stream.connect_time.elapsed().as_micros() as u32;
+        stream.write_frame(&numbered(100)).unwrap();
+        let after = stream.connect_time.elapsed().as_micros() as u32;
+        let (start, _) = received_times(&server);
+        assert!(start > end);
+        assert!(
+            (before..=after).contains(&start),
+            "{before} {start} {after}"
+        );
+    }
+
+    #[test]
+    fn write_wave_while_stops_between_datagrams() {
+        let points = numbered(3_000);
+        for allowed in [0, 1, 2, 5] {
+            let (mut stream, server) = connected_stream();
+            let mut asked = 0;
+            let write = stream.write_wave_while(&points, true, &mut || {
+                asked += 1;
+                asked <= allowed
+            });
+            let datagrams = received(&server);
+            assert!(write.ok);
+            assert_eq!(datagrams.len(), allowed);
+            assert_eq!(write.first_seq.is_some(), allowed > 0);
+            // `points` names the last point that really left.
+            let last_sent = write.points.checked_sub(1).map(|i| points[i]);
+            assert_eq!(datagrams.last().map(|(_, last)| *last), last_sent);
+        }
     }
 }
