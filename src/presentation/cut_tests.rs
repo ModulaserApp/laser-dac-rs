@@ -1318,22 +1318,134 @@ fn a_blocking_output_is_only_written_to_while_it_is_on() {
         assert!(control.set(session.control()).is_ok());
         session.send_frame(new_frame());
         session.control().arm().unwrap();
-        let wait_for = |done: &dyn Fn() -> bool| {
-            let started = Instant::now();
-            while !done() {
-                assert!(started.elapsed() < Duration::from_secs(10), "it goes on");
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        wait_for(&|| acts.load(Ordering::SeqCst) == 2);
+        wait_for(|| acts.load(Ordering::SeqCst) == 2);
         session.control().arm().unwrap();
         let before = on.load(Ordering::SeqCst);
-        wait_for(&|| on.load(Ordering::SeqCst) > before);
+        wait_for(|| on.load(Ordering::SeqCst) > before);
         let off = off.load(Ordering::SeqCst);
         assert_eq!(
             off, 0,
             "during open: {at_open}, first fails: {first_open_fails}"
         );
+    }
+}
+
+/// An output of which `opens` says for the first, second and every later command
+/// to open it whether that succeeds. With the count of those commands, and of the
+/// writes while it is on and off.
+fn unwilling_output(
+    model: OutputModel,
+    opens: impl Fn(usize) -> bool + Send + 'static,
+) -> (Scripted, [Arc<AtomicUsize>; 3]) {
+    let is_on = Arc::new(AtomicBool::new(false));
+    let counts: [Arc<AtomicUsize>; 3] = Default::default();
+    let [commands, on, off] = counts.clone();
+    let open = Arc::clone(&is_on);
+    let mut device = Scripted::new(caps(model), move |_, _| {
+        let count = if open.load(Ordering::SeqCst) {
+            &on
+        } else {
+            &off
+        };
+        count.fetch_add(1, Ordering::SeqCst);
+        WriteOutcome::Written
+    });
+    device.shutter = Box::new(move |wanted| {
+        let succeeds = !wanted || opens(commands.fetch_add(1, Ordering::SeqCst) + 1);
+        is_on.store(wanted && succeeds, Ordering::SeqCst);
+        if succeeds {
+            Ok(())
+        } else {
+            Err(crate::error::Error::invalid_config("it stays off"))
+        }
+    });
+    (device, counts)
+}
+
+fn wait_for(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(10), "it goes on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Nothing is written to it, so no write can find out that it is stuck.
+#[test]
+fn a_blocking_output_that_will_not_open_is_connected_anew() {
+    let (device, [commands, on, off]) = unwilling_output(OutputModel::BlockingFifo, |_| false);
+    let info = DacInfo {
+        id: "reconnectblockingfifo:10.0.0.99".into(),
+        name: "Unwilling".into(),
+        kind: device.dac_type(),
+        caps: device.caps.clone(),
+    };
+    let (writes, resets) = (Arc::new(Mutex::new(Vec::new())), Arc::default());
+    let new_writes = Arc::clone(&writes);
+    let dac =
+        crate::stream::Dac::new(info, device.into_backend()).with_discovery_factory(move || {
+            let none = crate::device::EnabledDacTypes::none();
+            let mut discovery = crate::discovery::DacDiscovery::new(none);
+            discovery.register(Box::new(super::ReconnectBlockingFifoDiscoverer {
+                writes: Arc::clone(&new_writes),
+                resets: Arc::clone(&resets),
+            }));
+            discovery
+        });
+    let causes = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&causes);
+    let reconnect = crate::config::ReconnectConfig::new()
+        .backoff(Duration::from_millis(20))
+        .on_disconnect(move |cause| log.lock().unwrap().push(cause.to_string()));
+    let config = FrameSessionConfig::new(30_000).with_reconnect(reconnect);
+    let (session, _) = dac.start_frame_session(config).unwrap();
+    session.send_frame(new_frame());
+    session.control().arm().unwrap();
+
+    let is_lit = |points: &Vec<LaserPoint>| points.iter().any(|p| p.g > 0);
+    wait_for(|| writes.lock().unwrap().iter().any(is_lit));
+    assert_eq!(commands.load(Ordering::SeqCst), 3);
+    assert_eq!(on.load(Ordering::SeqCst) + off.load(Ordering::SeqCst), 0);
+    let causes = causes.lock().unwrap();
+    assert!(
+        causes.len() == 1 && causes[0].contains("it stays off"),
+        "{causes:?}"
+    );
+}
+
+/// Twice in a row is not enough, however often it happens.
+#[test]
+fn a_blocking_output_that_opens_late_is_kept() {
+    let every_third = |count| count % 3 == 0;
+    let (device, [commands, on, off]) = unwilling_output(OutputModel::BlockingFifo, every_third);
+    let config = FrameSessionConfig::new(30_000);
+    let session = FrameSession::start(device.into_backend(), config, None).unwrap();
+    session.send_frame(new_frame());
+    for round in 1..=3 {
+        session.control().arm().unwrap();
+        wait_for(|| commands.load(Ordering::SeqCst) == 3 * round);
+        let before = on.load(Ordering::SeqCst);
+        wait_for(|| on.load(Ordering::SeqCst) > before);
+        session.control().disarm().unwrap();
+    }
+    assert_eq!(off.load(Ordering::SeqCst), 0);
+}
+
+/// The others are written to in any case, as they always were.
+#[test]
+fn only_a_blocking_output_is_given_up_when_it_does_not_open() {
+    for model in MODELS {
+        if model == OutputModel::BlockingFifo {
+            continue;
+        }
+        let (device, [commands, _, off]) = unwilling_output(model, |_| false);
+        let config = FrameSessionConfig::new(30_000);
+        let session = FrameSession::start(device.into_backend(), config, None).unwrap();
+        session.send_frame(new_frame());
+        session.control().arm().unwrap();
+        wait_for(|| commands.load(Ordering::SeqCst) > 5);
+        let before = off.load(Ordering::SeqCst);
+        wait_for(|| off.load(Ordering::SeqCst) > before);
     }
 }
 

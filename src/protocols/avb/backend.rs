@@ -568,6 +568,11 @@ impl DacBackend for AvbBackend {
         if let Some(runtime) = &self.runtime {
             runtime.shutter_open.store(open, Ordering::Release);
         }
+        if !open {
+            // The callback reads the shutter once per buffer, so it can still
+            // play the start of what is written next.
+            self.forget_color();
+        }
         Ok(())
     }
 }
@@ -1706,10 +1711,11 @@ mod tests {
         backend.disconnect().unwrap();
     }
 
-    /// Between the last lit point and the first dark one lie samples of both.
+    /// Between the last lit point and the first dark one lie samples of both. A
+    /// callback that saw the shutter open can play them after it was closed.
     #[test]
     fn no_sample_after_the_light_is_taken_out_is_lit() {
-        let play = |forgets: bool| {
+        let play = |takes_light_out: fn(&mut AvbBackend)| {
             let engine = Arc::new(FakeAudioEngine::new(6));
             engine.paused.store(true, Ordering::Release);
             let mut backend =
@@ -1719,22 +1725,24 @@ mod tests {
             backend.try_write_points(30_000, &lit).unwrap();
             let runtime = Arc::clone(backend.runtime.as_ref().unwrap());
             while runtime.pop_point().is_some() {}
-            if forgets {
-                backend.forget_color();
-            }
+            takes_light_out(&mut backend);
             let dark = vec![LaserPoint::blanked(0.45, 0.5); 50];
             backend.try_write_points(30_000, &dark).unwrap();
             let played: Vec<_> = std::iter::from_fn(|| runtime.pop_point()).collect();
             backend.disconnect().unwrap();
             played
         };
-        let (blended, dark) = (play(false), play(true));
+        let blended = play(|_| {});
         assert!(blended[0].r > 0.5);
-        assert!(dark
-            .iter()
-            .all(|p| (p.r, p.g, p.b, p.i) == (0.0, 0.0, 0.0, 0.0)));
         let path = |played: &[StreamPoint]| played.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
-        assert_eq!(path(&blended), path(&dark), "the position runs on");
+        let forgets: fn(&mut AvbBackend) = |backend| backend.forget_color();
+        let closes: fn(&mut AvbBackend) = |backend| backend.set_shutter(false).unwrap();
+        for (what, takes_light_out) in [("forget_color", forgets), ("closed shutter", closes)] {
+            let dark = play(takes_light_out);
+            let is_dark = |p: &StreamPoint| (p.r, p.g, p.b, p.i) == (0.0, 0.0, 0.0, 0.0);
+            assert!(dark.iter().all(is_dark), "{what}");
+            assert_eq!(path(&blended), path(&dark), "{what}: the position runs on");
+        }
     }
 
     #[test]
