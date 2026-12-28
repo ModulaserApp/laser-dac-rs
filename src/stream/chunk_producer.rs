@@ -288,6 +288,10 @@ impl FifoContentSource for ChunkProducer {
         self.invalidate();
     }
 
+    fn blank_cached(&mut self) {
+        blank_prefix(&mut self.buf[..self.cached_len]);
+    }
+
     fn reserve_buf(&mut self, n: usize) {
         self.ensure_buf(n);
     }

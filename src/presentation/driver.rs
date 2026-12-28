@@ -670,6 +670,7 @@ mod lifecycle_tests {
         fn discard_cached(&mut self) {
             self.events.lock().unwrap().push("discard");
         }
+        fn blank_cached(&mut self) {}
         fn reserve_buf(&mut self, _: usize) {}
         fn on_reconnect(&mut self, _: &DacInfo) {}
         fn is_ended(&self) -> bool {

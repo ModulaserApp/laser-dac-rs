@@ -177,6 +177,10 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
             }
             self.write_pending = true;
             self.pending_pps = ctx.pps;
+        } else if !ctx.is_armed {
+            // A disarm can come after the driver last matched the armed state,
+            // so that the frame is still here. It can be lit.
+            source.blank_cached();
         }
         let pps = self.pending_pps;
 

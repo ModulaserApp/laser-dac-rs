@@ -25,6 +25,8 @@ use crate::presentation::{
     OutputFilterContext, TransitionFn, TransitionPlan,
 };
 use crate::session::{ControlMsg, SessionControl};
+use crate::stream::chunk_producer::ChunkProducer;
+use crate::stream::ChunkResult;
 
 const FULL: u16 = u16::MAX;
 /// Largest distance between two points of the frames and travels used here.
@@ -917,18 +919,40 @@ struct RefusedOnce {
     writes: Writes,
 }
 
-struct RefusingDevice {
-    device: Device,
-    meanwhile: Option<Box<dyn FnOnce() + Send>>,
-    writes: Writes,
+type Answer = Box<dyn FnMut(u32, &[LaserPoint]) -> WriteOutcome + Send>;
+
+/// Answers every write as the test says.
+struct Scripted {
+    caps: DacCapabilities,
+    estimator: SoftwareDecayEstimator,
+    answer: Answer,
 }
 
-impl DacBackend for RefusingDevice {
+impl Scripted {
+    fn backend(
+        caps: DacCapabilities,
+        answer: impl FnMut(u32, &[LaserPoint]) -> WriteOutcome + Send + 'static,
+    ) -> BackendKind {
+        let is_frame = caps.output_model == OutputModel::UsbFrameSwap;
+        let device = Box::new(Self {
+            caps,
+            estimator: SoftwareDecayEstimator::new(),
+            answer: Box::new(answer),
+        });
+        if is_frame {
+            BackendKind::frame_swap(device).unwrap()
+        } else {
+            BackendKind::fifo(device).unwrap()
+        }
+    }
+}
+
+impl DacBackend for Scripted {
     fn dac_type(&self) -> DacType {
-        self.device.dac_type()
+        DacType::Custom("Scripted".into())
     }
     fn caps(&self) -> &DacCapabilities {
-        self.device.caps()
+        &self.caps
     }
     fn connect(&mut self) -> DacResult<()> {
         Ok(())
@@ -947,37 +971,24 @@ impl DacBackend for RefusingDevice {
     }
 }
 
-impl RefusingDevice {
-    fn write(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        self.writes.lock().unwrap().push((pps, points.to_vec()));
-        Ok(match self.meanwhile.take() {
-            Some(meanwhile) => {
-                meanwhile();
-                WriteOutcome::WouldBlock
-            }
-            None => WriteOutcome::Written,
-        })
+impl FifoBackend for Scripted {
+    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        Ok((self.answer)(pps, points))
+    }
+    fn estimator(&self) -> &dyn BufferEstimator {
+        &self.estimator
     }
 }
 
-impl FrameSwapBackend for RefusingDevice {
+impl FrameSwapBackend for Scripted {
     fn frame_capacity(&self) -> usize {
-        self.device.frame_capacity()
+        4095
     }
     fn is_ready_for_frame(&mut self) -> bool {
         true
     }
     fn write_frame(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        self.write(pps, points)
-    }
-}
-
-impl FifoBackend for RefusingDevice {
-    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
-        self.write(pps, points)
-    }
-    fn estimator(&self) -> &dyn BufferEstimator {
-        self.device.estimator()
+        Ok((self.answer)(pps, points))
     }
 }
 
@@ -990,30 +1001,23 @@ impl RefusedOnce {
         }
         while control_rx.try_recv().is_ok() {}
         let writes = Writes::default();
-        let handle = control.clone();
-        let device = RefusingDevice {
-            device: Device {
-                caps: caps(model.clone()),
-                estimator: SoftwareDecayEstimator::new(),
-                stops: Stops {
-                    reached: mpsc::channel().0,
-                    answers: Arc::new(Mutex::new(mpsc::channel().1)),
-                },
-            },
-            meanwhile: Some(Box::new(move || meanwhile(&handle))),
-            writes: Arc::clone(&writes),
-        };
-        let is_frame = model == OutputModel::UsbFrameSwap;
-        let backend = if is_frame {
-            BackendKind::frame_swap(Box::new(device)).unwrap()
-        } else {
-            BackendKind::fifo(Box::new(device)).unwrap()
-        };
+        let (handle, log) = (control.clone(), Arc::clone(&writes));
+        let mut meanwhile = Some(meanwhile);
+        let backend = Scripted::backend(caps(model), move |pps, points| {
+            log.lock().unwrap().push((pps, points.to_vec()));
+            match meanwhile.take() {
+                Some(meanwhile) => {
+                    meanwhile(&handle);
+                    WriteOutcome::WouldBlock
+                }
+                None => WriteOutcome::Written,
+            }
+        });
         // The delay and the filter both hold light back from slice to slice.
         let mut pipeline = pipeline(holding_travel(), Duration::from_micros(300), true);
         pipeline.set_pending(long_red_frame());
         Self {
-            adapter: for_backend(&backend, is_frame).unwrap(),
+            adapter: for_backend(&backend, backend.is_frame_swap()).unwrap(),
             backend,
             pipeline,
             control,
@@ -1047,19 +1051,83 @@ impl RefusedOnce {
     }
 }
 
+/// Only a network DAC waits for a write to be taken, and an `arm()` ends that
+/// wait. The other outputs try again at the next step.
+fn refuse(model: &OutputModel) -> fn(&SessionControl) {
+    match model {
+        OutputModel::NetworkFifo => |control| control.arm().unwrap(),
+        _ => |_| {},
+    }
+}
+
 /// The driver matches the armed state first and reads it for the step after
 /// that. A disarm can fall in between.
 #[test]
 fn a_refused_slice_does_not_go_out_lit_once_the_session_is_disarmed() {
-    let mut dac = RefusedOnce::new(OutputModel::NetworkFifo, true, |control| {
-        control.arm().unwrap()
+    for model in MODELS {
+        let mut dac = RefusedOnce::new(model.clone(), true, refuse(&model));
+        dac.step(30_000, true);
+        dac.control.disarm().unwrap();
+        // The disarm ends the wait for a timed packet, unless it is late.
+        std::thread::sleep(Duration::from_millis(20));
+        dac.step(30_000, false);
+        let writes = dac.writes.lock().unwrap();
+        assert!(writes[0].1.iter().any(|p| p.r > 0), "{model:?}");
+        // This one writes nothing while it is disarmed.
+        let is_silent = model == OutputModel::BlockingFifo;
+        assert_eq!(writes.len(), if is_silent { 1 } else { 2 }, "{model:?}");
+        for (_, points) in &writes[1..] {
+            assert!(points.iter().all(is_dark), "{model:?}");
+        }
+    }
+}
+
+/// The same for an application that makes the points itself.
+#[test]
+fn a_refused_chunk_of_a_stream_does_not_go_out_lit_once_it_is_disarmed() {
+    let writes = Writes::default();
+    let log = Arc::clone(&writes);
+    let mut backend = Scripted::backend(caps(OutputModel::UdpTimed), move |pps, points| {
+        let mut log = log.lock().unwrap();
+        log.push((pps, points.to_vec()));
+        if log.len() == 1 {
+            WriteOutcome::WouldBlock
+        } else {
+            WriteOutcome::Written
+        }
     });
-    dac.step(30_000, true);
-    dac.control.disarm().unwrap();
-    dac.step(30_000, false);
-    let writes = dac.writes.lock().unwrap();
-    assert!(writes[0].1.iter().any(|p| p.r > 0));
-    assert_eq!(writes.len(), 2);
+    let mut adapter = for_backend(&backend, false).unwrap();
+    let (control_tx, control_rx) = mpsc::channel();
+    let control = SessionControl::new(control_tx, Duration::ZERO, 30_000);
+    let mut stream = ChunkProducer::new(
+        |_, points| {
+            points.fill(red(0.0, 0.0));
+            ChunkResult::Filled(points.len())
+        },
+        control.clone(),
+        IdlePolicy::Blank,
+        Duration::ZERO,
+        0,
+        Arc::default(),
+    );
+    for is_armed in [true, false] {
+        adapter.step(&mut LoopCtx {
+            backend: &mut backend,
+            source: ContentSourceKind::Fifo(&mut stream),
+            control: &control,
+            control_rx: &control_rx,
+            metrics: &FrameSessionMetrics::new(true),
+            shutter_open: &mut ShutterState::Closed,
+            error_sink: &mut |_| {},
+            target_buffer: Duration::from_millis(20),
+            pps: 30_000,
+            is_armed,
+            clock: &SystemClock,
+        });
+    }
+    let writes = writes.lock().unwrap();
+    assert!(writes[0].1.iter().all(|p| p.r > 0));
+    assert_eq!(writes[1].1.len(), writes[0].1.len());
     assert!(writes[1].1.iter().all(is_dark));
 }
 
@@ -1069,13 +1137,7 @@ fn a_refused_slice_does_not_go_out_lit_once_the_session_is_disarmed() {
 fn a_refused_slice_keeps_the_rate_it_was_made_for() {
     for model in MODELS {
         for new_rate in [5_000, 100_000] {
-            // Only a network DAC waits for the write to be taken. An `arm()`
-            // ends that wait.
-            let meanwhile: fn(&SessionControl) = match model {
-                OutputModel::NetworkFifo => |control| control.arm().unwrap(),
-                _ => |_| {},
-            };
-            let mut dac = RefusedOnce::new(model.clone(), true, meanwhile);
+            let mut dac = RefusedOnce::new(model.clone(), true, refuse(&model));
             dac.step(30_000, true);
             dac.step(new_rate, true);
             dac.step(new_rate, true);
@@ -1292,4 +1354,104 @@ fn a_cut_request_never_outlives_the_frame_it_came_with() {
         }
         assert_eq!(outlived, 0, "of {rounds} requests");
     });
+}
+
+/// A fingerprint of what every output wrote in 0.14.3, with writes refused at
+/// random, while the application changed nothing but its frames and armed and
+/// disarmed as the driver sees it. Of a slice for a disarmed session only the
+/// path counts, see above.
+#[test]
+fn outputs_that_are_left_alone_write_what_they_always_did() {
+    let mut print = 0xcbf2_9ce4_8422_2325_u64;
+    for (index, model) in MODELS.into_iter().enumerate() {
+        let writes = Writes::default();
+        let log = Arc::clone(&writes);
+        let mut refusals = Dice::new(1 + index as u64);
+        let caps = DacCapabilities {
+            max_points_per_chunk: 100,
+            ..caps(model)
+        };
+        let mut backend = Scripted::backend(caps, move |pps, points| {
+            log.lock().unwrap().push((pps, points.to_vec()));
+            match refusals.roll(3) {
+                0 => WriteOutcome::WouldBlock,
+                _ => WriteOutcome::Written,
+            }
+        });
+        let is_frame = backend.is_frame_swap();
+        let mut adapter = for_backend(&backend, is_frame).unwrap();
+        let mut pipeline = pipeline(holding_travel(), Duration::from_micros(50), true);
+        let (control_tx, control_rx) = mpsc::channel();
+        let control = SessionControl::new(control_tx, Duration::ZERO, 100_000);
+        let mut dice = Dice::new(9 + index as u64);
+        let mut is_armed = false;
+        for step in 0..600 {
+            if step % 40 == 0 {
+                is_armed = !is_armed;
+                FifoContentSource::discard_cached(&mut pipeline);
+                adapter.on_state_change(is_armed);
+                if is_armed {
+                    control.arm().unwrap();
+                    FifoContentSource::arm_startup_blank(&mut pipeline, 100_000);
+                } else {
+                    control.disarm().unwrap();
+                    FifoContentSource::on_disarm(&mut pipeline);
+                }
+                while control_rx.try_recv().is_ok() {}
+            }
+            if dice.roll(6) == 0 {
+                let points = (0..1 + dice.roll(60)).map(|i| red(0.01 * i as f32, 0.2));
+                pipeline.set_pending(Frame::new(points.collect()));
+            }
+            let source = if is_frame {
+                ContentSourceKind::Frame(&mut pipeline)
+            } else {
+                ContentSourceKind::Fifo(&mut pipeline)
+            };
+            adapter.step(&mut LoopCtx {
+                backend: &mut backend,
+                source,
+                control: &control,
+                control_rx: &control_rx,
+                metrics: &FrameSessionMetrics::new(true),
+                shutter_open: &mut ShutterState::Closed,
+                error_sink: &mut |_| {},
+                target_buffer: Duration::from_millis(20),
+                pps: 100_000,
+                is_armed,
+                clock: &SystemClock,
+            });
+            for (pps, points) in writes.lock().unwrap().drain(..) {
+                let color = |p: &LaserPoint| u64::from(p.r) << 16 | u64::from(p.intensity);
+                let words = points.iter().flat_map(|p| {
+                    [
+                        u64::from(p.x.to_bits()) << 32 | u64::from(p.y.to_bits()),
+                        if is_armed { color(p) } else { 0 },
+                    ]
+                });
+                for word in [u64::from(pps), points.len() as u64]
+                    .into_iter()
+                    .chain(words)
+                {
+                    print = (print ^ word).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+    }
+    assert_eq!(print, 8_389_827_573_253_587_456);
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed))
+    }
+
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
 }

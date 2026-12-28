@@ -50,8 +50,9 @@ pub(crate) trait FifoContentSource: Send {
     fn discard_cached(&mut self);
 
     /// Take the light out of the cached slice, which stays cached. Adapters
-    /// call it right before a write when a cut was requested meanwhile.
-    fn blank_cached(&mut self) {}
+    /// call it right before a write when a cut was requested meanwhile, or when
+    /// the slice was refused and the session is not armed any more.
+    fn blank_cached(&mut self);
 
     /// Reserve working-buffer capacity for `n` points.
     fn reserve_buf(&mut self, n: usize);
@@ -122,8 +123,9 @@ pub(crate) trait FrameContentSource: Send {
     fn discard_cached(&mut self);
 
     /// Take the light out of the cached slice, which stays cached. Adapters
-    /// call it right before a write when a cut was requested meanwhile.
-    fn blank_cached(&mut self) {}
+    /// call it right before a write when a cut was requested meanwhile, or when
+    /// the slice was refused and the session is not armed any more.
+    fn blank_cached(&mut self);
 
     /// Reset derived state on reconnect.
     fn on_reconnect(&mut self, info: &DacInfo);

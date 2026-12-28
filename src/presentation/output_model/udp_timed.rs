@@ -133,6 +133,10 @@ impl OutputModelAdapter for UdpTimedAdapter {
                 return StepOutcome::Continue;
             }
             self.has_retain = true;
+        } else if !ctx.is_armed {
+            // A disarm can come after the driver last matched the armed state,
+            // so that the slice is still here. It can be lit.
+            source.blank_cached();
         }
 
         // Making the slice, or waiting for the device, took time in which a cut
