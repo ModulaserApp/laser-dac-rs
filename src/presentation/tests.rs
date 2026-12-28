@@ -2627,6 +2627,12 @@ fn test_frame_session_frame_swap_retries_same_inflight_frame_on_wouldblock() {
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
     wait_for_writes(&writes, before + 2, PATIENCE);
+    // The device takes it in the end, and gets the next frame.
+    block_next_writes.store(0, Ordering::SeqCst);
+    wait_until("the device takes the frame", || {
+        let writes = writes.lock().unwrap();
+        writes.last() != writes.get(before)
+    });
 
     let writes = writes.lock().unwrap();
     let first = &writes[before];
@@ -2639,6 +2645,13 @@ fn test_frame_session_frame_swap_retries_same_inflight_frame_on_wouldblock() {
         is_encoded_frame_swap_transition(first, 1.0, 5.0),
         "expected encoded A→B frame, got {:?}",
         first
+    );
+
+    let retries = writes[before..].iter().take_while(|w| *w == first).count();
+    assert!(
+        !is_encoded_frame_swap_transition(&writes[before + retries], 1.0, 5.0),
+        "the way from A to B is taken once, got {:?}",
+        writes[before + retries]
     );
 
     drop(writes);
@@ -3275,7 +3288,9 @@ fn test_frame_session_udp_timed_metrics_advance_while_retrying_same_chunk() {
     wait_for_writes(&writes, before_writes + 2, PATIENCE);
     let baseline_write = metrics.last_write_success().unwrap();
     let before_activity = metrics.last_loop_activity().unwrap();
-    wait_for_writes(&writes, before_writes + 5, PATIENCE);
+    // However many there have been until now: activity is noted after a write.
+    let sampled = writes.lock().unwrap().len();
+    wait_for_writes(&writes, sampled + 2, PATIENCE);
 
     assert!(
         metrics.last_loop_activity().unwrap() > before_activity,

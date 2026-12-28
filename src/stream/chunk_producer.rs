@@ -158,6 +158,12 @@ impl ChunkProducer {
         self.color_delay_line
             .resize(duration_to_points(color_delay, pps));
         self.color_delay_line.apply(&mut self.buf[..n]);
+
+        // The delay line can still hold colours of a chunk that was made while
+        // armed. They would light up where the mirrors are parked.
+        if !is_armed {
+            blank_prefix(&mut self.buf[..n]);
+        }
     }
 
     /// Fill a range with the appropriate idle-policy fallback. Returns

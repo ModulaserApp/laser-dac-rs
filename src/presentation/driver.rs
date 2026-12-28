@@ -292,7 +292,10 @@ fn run_loop(inputs: &mut DriverInputs) -> Result<SessionExit> {
                 Err(exit) => return Ok(exit),
             }
         }
-        let is_armed = inputs.control.is_armed();
+        // The state that was just carried out, not the newest one: what the
+        // application asked for since is looked at right before each write.
+        inputs.control.mark_handled(state.handled_state);
+        let is_armed = state.handled_state.is_armed();
 
         // The last error this step reported. Adapters report the error that
         // ends a connection through the sink just before returning

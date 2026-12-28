@@ -98,28 +98,18 @@ impl OutputModelAdapter for BlockingFifoAdapter {
             self.retained_pps = ctx.pps;
         }
 
-        // Making the slice, or waiting for the device, took time in which a cut
-        // can have been requested. Past this point the write is under way.
-        if ctx.control.is_cut_requested() {
-            source.blank_cached();
-        }
         // Blocking write: `try_write` stalls until the device ring accepts the
         // whole chunk, which is the pacing we rely on. The backend bounds the
         // stall (LaserCube USB: `Stream::data_write_timeout`) and reports a
         // device that stops draining as an error, which ends below in a
         // disconnect; stop and disarm are handled once it returns.
-        let (n, outcome) = match source.cached_slice() {
-            Some(slice) => (slice.len(), ctx.backend.try_write(self.retained_pps, slice)),
-            None => {
-                self.has_retain = false;
-                return StepOutcome::Continue;
-            }
+        let Some((_, outcome)) = super::write_cached(ctx, self.retained_pps) else {
+            self.has_retain = false;
+            return StepOutcome::Continue;
         };
 
         match outcome {
             Ok(WriteOutcome::Written) => {
-                ctx.metrics.mark_write_success();
-                source.commit_written(n, ctx.is_armed);
                 self.has_retain = false;
             }
             Ok(WriteOutcome::WouldBlock) => {
@@ -145,7 +135,7 @@ impl OutputModelAdapter for BlockingFifoAdapter {
                 // (LaserCube USB drops its stream, which sends output-off and
                 // ring-clear). That is best effort: those commands can time
                 // out on a wedged device and their result is not checked.
-                source.discard_cached();
+                ctx.source.discard_cached();
                 self.has_retain = false;
                 if !e.is_disconnected() {
                     log::warn!("write error, disconnecting backend: {e}");

@@ -82,6 +82,9 @@ struct SessionControlInner {
     desired_state: AtomicU64,
     /// Whether a stop has been requested.
     stop_requested: AtomicBool,
+    /// The desired state that the driver has carried out: closed the shutter or
+    /// opened it, dropped what was made before, begun the startup blanking.
+    handled_state: AtomicU64,
     /// Whether a submitted frame is waiting to replace the current one before
     /// its end, for an adapter that would first send more of the current one.
     cut_requested: AtomicBool,
@@ -110,6 +113,7 @@ impl SessionControl {
             inner: Arc::new(SessionControlInner {
                 desired_state: AtomicU64::new(0),
                 stop_requested: AtomicBool::new(false),
+                handled_state: AtomicU64::new(0),
                 cut_requested: AtomicBool::new(false),
                 control_tx: Mutex::new(control_tx),
                 color_delay: Mutex::new(color_delay),
@@ -120,6 +124,19 @@ impl SessionControl {
                 }),
             }),
         }
+    }
+
+    pub(crate) fn mark_handled(&self, state: DesiredState) {
+        self.inner.handled_state.store(state.0, Ordering::SeqCst);
+    }
+
+    /// Whether the application asked for something that the driver has not
+    /// carried out yet: a cut, a disarm, or a disarm and an arm after it. A
+    /// slice that was made before must not show light then.
+    pub(crate) fn is_ahead_of_driver(&self) -> bool {
+        self.is_cut_requested()
+            || self.inner.desired_state.load(Ordering::SeqCst)
+                != self.inner.handled_state.load(Ordering::SeqCst)
     }
 
     pub(crate) fn request_cut(&self) {

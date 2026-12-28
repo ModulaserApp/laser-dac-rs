@@ -49,9 +49,8 @@ pub(crate) trait FifoContentSource: Send {
     /// `commit_written`. Used by shared arm/disarm lifecycle handling.
     fn discard_cached(&mut self);
 
-    /// Take the light out of the cached slice, which stays cached. Adapters
-    /// call it right before a write when a cut was requested meanwhile, or when
-    /// the slice was refused and the session is not armed any more.
+    /// Take the light out of the cached slice, which stays cached. See
+    /// [`write_cached`](super::output_model::write_cached).
     fn blank_cached(&mut self);
 
     /// Reserve working-buffer capacity for `n` points.
@@ -122,9 +121,8 @@ pub(crate) trait FrameContentSource: Send {
     /// lifecycle handling.
     fn discard_cached(&mut self);
 
-    /// Take the light out of the cached slice, which stays cached. Adapters
-    /// call it right before a write when a cut was requested meanwhile, or when
-    /// the slice was refused and the session is not armed any more.
+    /// Take the light out of the cached slice, which stays cached. See
+    /// [`write_cached`](super::output_model::write_cached).
     fn blank_cached(&mut self);
 
     /// Reset derived state on reconnect.
@@ -166,4 +164,34 @@ pub(crate) trait FrameContentSource: Send {
 pub(crate) enum ContentSourceKind<'a> {
     Fifo(&'a mut dyn FifoContentSource),
     Frame(&'a mut dyn FrameContentSource),
+}
+
+impl ContentSourceKind<'_> {
+    pub fn cached_slice(&self) -> Option<&[LaserPoint]> {
+        match self {
+            Self::Fifo(source) => source.cached_slice(),
+            Self::Frame(source) => source.cached_slice(),
+        }
+    }
+
+    pub fn blank_cached(&mut self) {
+        match self {
+            Self::Fifo(source) => source.blank_cached(),
+            Self::Frame(source) => source.blank_cached(),
+        }
+    }
+
+    pub fn discard_cached(&mut self) {
+        match self {
+            Self::Fifo(source) => source.discard_cached(),
+            Self::Frame(source) => source.discard_cached(),
+        }
+    }
+
+    pub fn commit_written(&mut self, n: usize, is_armed: bool) {
+        match self {
+            Self::Fifo(source) => source.commit_written(n, is_armed),
+            Self::Frame(source) => source.commit_written(n, is_armed),
+        }
+    }
 }
