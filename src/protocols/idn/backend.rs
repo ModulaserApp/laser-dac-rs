@@ -7,6 +7,7 @@ use crate::error::{Error, Result};
 use crate::point::LaserPoint;
 use crate::protocols::idn::dac::stream::PointFormat;
 use crate::protocols::idn::dac::{stream, ServerInfo, ServiceInfo};
+use crate::protocols::idn::error::{CommunicationError, ResponseError};
 use crate::protocols::idn::protocol::{PointExtended, PointXyrgbHighRes, PointXyrgbi};
 use crossbeam_queue::ArrayQueue;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -228,6 +229,16 @@ enum WorkerCommand {
     Wake,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextAck {
+    /// The packet with this sequence number was accepted.
+    Accepted(u16),
+    /// Nothing came within the time.
+    Timeout,
+    /// The receiver reported an error, or cannot be reached.
+    Refused,
+}
+
 trait WorkerStream {
     fn scan_speed(&self) -> u32;
     fn set_scan_speed(&mut self, pps: u32);
@@ -242,8 +253,8 @@ trait WorkerStream {
     ) -> stream::PartialWrite;
     /// How far the timestamp of the next chunk lies in the future.
     fn ahead_of_time(&self) -> Duration;
-    /// Wait for an acknowledgment of one of `seqs` and return which one it was.
-    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> Option<u16>;
+    /// Wait for an acknowledgment of one of `seqs`.
+    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> NextAck;
     /// Send a ping and report whether a response arrived within `timeout`.
     fn ping(&mut self, timeout: Duration) -> bool;
     fn close(&mut self);
@@ -283,8 +294,12 @@ impl WorkerStream for stream::Stream {
         stream::Stream::ahead_of_time(self)
     }
 
-    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> Option<u16> {
-        stream::Stream::recv_acknowledge_of(self, seqs, timeout).ok()
+    fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> NextAck {
+        match self.recv_acknowledge_of(seqs, timeout) {
+            Ok(seq) => NextAck::Accepted(seq),
+            Err(CommunicationError::Response(ResponseError::Timeout)) => NextAck::Timeout,
+            Err(_) => NextAck::Refused,
+        }
     }
 
     fn ping(&mut self, timeout: Duration) -> bool {
@@ -603,10 +618,14 @@ impl Inbox {
         }
     }
 
-    /// Wait for a command. Returns false if none came within `timeout`.
-    fn wait(&mut self, timeout: Duration) -> bool {
+    /// Wait for something to do. Returns false if nothing came within `timeout`.
+    ///
+    /// `stops` is how many stops the worker has dealt with. A later one can come
+    /// in just before this, and looking for a chunk takes its wake-up out of the
+    /// queue.
+    fn wait(&mut self, stops: u64, timeout: Duration) -> bool {
         self.poll();
-        if self.next.is_some() || self.shutting_down() {
+        if self.next.is_some() || self.shutting_down() || self.control.stops() != stops {
             return true;
         }
         match self.rx.recv_timeout(timeout) {
@@ -624,8 +643,9 @@ enum DarkTail {
     Confirmed,
     /// The time limit passed first.
     Unconfirmed,
-    /// New output arrived, written after this many stops.
-    NewOutput { stops: u64 },
+    /// New output arrived, written after this many stops. The receiver may have
+    /// `answered` some of the dark points before that.
+    NewOutput { stops: u64, answered: bool },
 }
 
 /// Play dark points at `position` in real time, until the receiver acknowledged
@@ -681,7 +701,7 @@ fn play_dark_tail<S: WorkerStream>(
             .min(start + limit(inbox.shutting_down()));
         while acknowledged < DARK_CONFIRMED {
             let timeout = wake.saturating_duration_since(Instant::now());
-            let Some(seq) = stream.next_ack(&unacknowledged, timeout) else {
+            let NextAck::Accepted(seq) = stream.next_ack(&unacknowledged, timeout) else {
                 break;
             };
             unacknowledged.retain(|s| *s != seq);
@@ -696,7 +716,10 @@ fn play_dark_tail<S: WorkerStream>(
         }
         if let (Some(chunk), false) = (&inbox.next, closing) {
             if sent >= DARK_BEFORE_NEW_OUTPUT {
-                return DarkTail::NewOutput { stops: chunk.stops };
+                return DarkTail::NewOutput {
+                    stops: chunk.stops,
+                    answered: acknowledged > Duration::ZERO,
+                };
             }
         }
         if played >= limit(inbox.shutting_down()) {
@@ -705,7 +728,8 @@ fn play_dark_tail<S: WorkerStream>(
     }
 }
 
-/// Wait for the acknowledgment of `seq`. `None` if output ended meanwhile.
+/// Wait for the acknowledgment of `seq`. An error is an answer too: waiting on
+/// would not change it. `None` if output ended meanwhile.
 fn wait_for_ack<S: WorkerStream>(
     stream: &mut S,
     seq: u16,
@@ -717,12 +741,11 @@ fn wait_for_ack<S: WorkerStream>(
         if now >= deadline {
             return Some(false);
         }
-        let until = deadline.min(now + ACK_POLL);
-        if stream.next_ack(&[seq], until - now).is_some() {
-            return Some(true);
+        match stream.next_ack(&[seq], ACK_POLL.min(deadline - now)) {
+            NextAck::Accepted(_) => return Some(true),
+            NextAck::Refused => return Some(false),
+            NextAck::Timeout => {}
         }
-        // A refused datagram ends the wait early.
-        thread::sleep(until.saturating_duration_since(Instant::now()));
     }
     None
 }
@@ -751,8 +774,19 @@ fn worker_loop<S: WorkerStream>(
             stops = control.stops();
             if let Some(position) = maybe_lit {
                 match play_dark_tail(&mut stream, position, point_format, &mut inbox, false) {
-                    DarkTail::Confirmed => maybe_lit = None,
-                    DarkTail::NewOutput { stops: seen } => stops = seen,
+                    DarkTail::Confirmed => {
+                        maybe_lit = None;
+                        misses = 0;
+                    }
+                    DarkTail::NewOutput {
+                        stops: seen,
+                        answered,
+                    } => {
+                        stops = seen;
+                        if answered {
+                            misses = 0;
+                        }
+                    }
                     DarkTail::Unconfirmed => {
                         maybe_lit = None;
                         log::warn!("idn worker: no answer to the dark points; closing");
@@ -763,7 +797,7 @@ fn worker_loop<S: WorkerStream>(
             continue;
         }
 
-        if !inbox.wait(stream::KEEPALIVE_INTERVAL) {
+        if !inbox.wait(stops, stream::KEEPALIVE_INTERVAL) {
             if stream.needs_keepalive() && !stream.send_keepalive() {
                 break;
             }
@@ -862,17 +896,18 @@ fn liveness_check_due(last_ack_check: Option<Instant>, misses: u32, now: Instant
 #[cfg(test)]
 mod tests {
     use super::{
-        ChunkBufferPool, ChunkPoints, Control, IdnBackend, Inbox, QueuedChunk, WorkerCommand,
-        WorkerStream, ACK_TIMEOUT, DARK_BEFORE_NEW_OUTPUT, DARK_CHUNK, DARK_CONFIRMED,
-        DARK_GIVE_UP, DARK_TAIL, DARK_TAIL_MAX, MAX_CONSECUTIVE_ACK_MISSES,
+        ChunkBufferPool, ChunkPoints, Control, IdnBackend, Inbox, NextAck, QueuedChunk,
+        WorkerCommand, WorkerStream, ACK_TIMEOUT, DARK_BEFORE_NEW_OUTPUT, DARK_CHUNK,
+        DARK_CONFIRMED, DARK_GIVE_UP, DARK_TAIL, DARK_TAIL_MAX, MAX_CONSECUTIVE_ACK_MISSES,
     };
     use crate::backend::{DacBackend, FifoBackend, WriteOutcome};
     use crate::point::LaserPoint;
-    use crate::protocols::idn::dac::stream::{PartialWrite, PointFormat};
+    use crate::protocols::idn::dac::stream::{self, PartialWrite, PointFormat, Stream};
     use crate::protocols::idn::dac::{ServerInfo, ServiceInfo, ServiceType};
     use crate::protocols::idn::protocol::PointXyrgbi;
+    use std::net::UdpSocket;
     use std::sync::atomic::Ordering;
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -972,9 +1007,15 @@ mod tests {
         fn ahead_of_time(&self) -> Duration {
             self.network.lock().unwrap().ahead
         }
-        fn next_ack(&mut self, seqs: &[u16], _timeout: Duration) -> Option<u16> {
+        fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> NextAck {
             let dead = self.network.lock().unwrap().dead;
-            seqs.first().copied().filter(|_| !dead)
+            match seqs.first() {
+                Some(seq) if !dead => NextAck::Accepted(*seq),
+                _ => {
+                    thread::sleep(timeout);
+                    NextAck::Timeout
+                }
+            }
         }
         fn ping(&mut self, _timeout: Duration) -> bool {
             !self.network.lock().unwrap().dead
@@ -1289,23 +1330,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inbox_drops_what_was_written_before_the_latest_stop() {
+    fn inbox() -> (mpsc::SyncSender<WorkerCommand>, Inbox) {
         let (tx, rx) = mpsc::sync_channel(4);
-        let mut inbox = Inbox {
+        let inbox = Inbox {
             rx,
             control: Arc::new(Control::default()),
             pool: Arc::new(ChunkBufferPool::new()),
             next: None,
             abandoned: false,
         };
-        let chunk = |stops| {
-            WorkerCommand::Chunk(QueuedChunk {
-                pps: 30_000,
-                points: ChunkPoints::Xyrgbi(vec![PointXyrgbi::default(); 20]),
-                stops,
-            })
-        };
+        (tx, inbox)
+    }
+
+    fn chunk(stops: u64) -> WorkerCommand {
+        WorkerCommand::Chunk(QueuedChunk {
+            pps: 30_000,
+            points: ChunkPoints::Xyrgbi(vec![PointXyrgbi::default(); 20]),
+            stops,
+        })
+    }
+
+    /// The stop comes after the worker looked for one and before it waits. Looking
+    /// for a chunk takes the wake-up out of the queue.
+    #[test]
+    fn waiting_ends_at_once_if_a_stop_is_pending() {
+        for stale_chunks in [0, 2] {
+            let (tx, mut inbox) = inbox();
+            for _ in 0..stale_chunks {
+                tx.send(chunk(0)).unwrap();
+            }
+            inbox.control.stops.fetch_add(1, Ordering::SeqCst);
+            tx.send(WorkerCommand::Wake).unwrap();
+
+            let begin = Instant::now();
+            assert!(
+                inbox.wait(0, Duration::from_secs(10)),
+                "slept through a stop"
+            );
+            assert!(begin.elapsed() < Duration::from_secs(5));
+            assert!(inbox.next.is_none());
+        }
+    }
+
+    #[test]
+    fn inbox_drops_what_was_written_before_the_latest_stop() {
+        let (tx, mut inbox) = inbox();
         tx.send(chunk(0)).unwrap();
         tx.send(chunk(0)).unwrap();
         inbox.poll();
@@ -1330,6 +1399,162 @@ mod tests {
         wait_for(&network, |log| lit_count(log) == 2);
         backend.disconnect().unwrap();
         assert!(!backend.is_connected());
+    }
+
+    /// A receiver that answers the dark points is alive, whatever it missed
+    /// before.
+    #[test]
+    fn answered_dark_points_clear_missed_answers() {
+        for new_output_at_once in [false, true] {
+            let network = Network {
+                dead: true,
+                ..Network::default()
+            };
+            let (mut backend, network) = start(PointFormat::Xyrgbi, network);
+            const MISSES: usize = MAX_CONSECUTIVE_ACK_MISSES as usize - 1;
+            for _ in 0..MISSES {
+                write(&mut backend, 30_000, &lit(20));
+            }
+            wait_for(&network, |log| lit_count(log) == MISSES);
+            thread::sleep(ACK_TIMEOUT * 3 / 2);
+
+            // It answers again until the next light, and misses that.
+            let shared = Arc::clone(&network);
+            {
+                let mut network = network.lock().unwrap();
+                network.dead = false;
+                network.after = Some(Box::new(move |log: &[Sent]| {
+                    if lit_count(log) > MISSES {
+                        shared.lock().unwrap().dead = true;
+                    }
+                }));
+            }
+            backend.stop().unwrap();
+            if !new_output_at_once {
+                wait_for(&network, |log| dark_time(log) >= DARK_TAIL - DARK_CHUNK);
+                thread::sleep(DARK_CHUNK * 4);
+            }
+            write(&mut backend, 30_000, &lit(20));
+            wait_for(&network, |log| lit_count(log) == MISSES + 1);
+            thread::sleep(ACK_TIMEOUT * 3 / 2);
+            assert!(
+                backend.is_connected(),
+                "one missed answer ended it, new_output_at_once={new_output_at_once}"
+            );
+        }
+    }
+
+    /// Ends the output from between two datagrams of a long chunk, on a real
+    /// socket.
+    struct EndsBetweenDatagrams {
+        stream: Stream,
+        control: Arc<OnceLock<Arc<Control>>>,
+        shutdown: bool,
+    }
+
+    /// How many datagrams of the chunk are sent before the end.
+    const SENT_BEFORE_THE_END: usize = 3;
+
+    impl WorkerStream for EndsBetweenDatagrams {
+        fn scan_speed(&self) -> u32 {
+            self.stream.scan_speed()
+        }
+        fn set_scan_speed(&mut self, pps: u32) {
+            self.stream.set_scan_speed(pps);
+        }
+        fn needs_keepalive(&self) -> bool {
+            false
+        }
+        fn send_keepalive(&mut self) -> bool {
+            true
+        }
+        fn write_while(
+            &mut self,
+            points: &ChunkPoints,
+            request_ack: bool,
+            proceed: &mut dyn FnMut() -> bool,
+        ) -> PartialWrite {
+            let long = points.len() > SENT_BEFORE_THE_END * DATAGRAM;
+            let mut asked = 0;
+            let (control, shutdown) = (&self.control, self.shutdown);
+            WorkerStream::write_while(&mut self.stream, points, request_ack, &mut || {
+                if long && asked == SENT_BEFORE_THE_END {
+                    let control = loop {
+                        if let Some(control) = control.get() {
+                            break control;
+                        }
+                        thread::yield_now();
+                    };
+                    if shutdown {
+                        control.shutdown.store(true, Ordering::SeqCst);
+                    } else {
+                        control.stops.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                asked += 1;
+                proceed()
+            })
+        }
+        fn ahead_of_time(&self) -> Duration {
+            self.stream.ahead_of_time()
+        }
+        fn next_ack(&mut self, seqs: &[u16], timeout: Duration) -> NextAck {
+            WorkerStream::next_ack(&mut self.stream, seqs, timeout)
+        }
+        fn ping(&mut self, _timeout: Duration) -> bool {
+            true
+        }
+        fn close(&mut self) {
+            WorkerStream::close(&mut self.stream);
+        }
+    }
+
+    #[test]
+    fn a_partly_sent_chunk_goes_dark_where_it_ended() {
+        for shutdown in [false, true] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut backend = test_backend();
+            backend
+                .server
+                .addresses
+                .push(receiver.local_addr().unwrap());
+            backend.server.services.push(backend.service.clone());
+            let stream = stream::connect(&backend.server, 0).unwrap();
+            let control = Arc::new(OnceLock::new());
+            backend.start_worker(EndsBetweenDatagrams {
+                stream,
+                control: Arc::clone(&control),
+                shutdown,
+            });
+            let _ = control.set(Arc::clone(&backend.runtime.as_ref().unwrap().control));
+            write(&mut backend, 30_000, &lit(3_000));
+
+            // The last point of every datagram with points: x, y and the colours.
+            let mut points: Vec<[u8; 8]> = Vec::new();
+            let mut buf = [0; 2048];
+            while let Ok(len) = receiver.recv(&mut buf) {
+                // Longer than a close message or an empty packet.
+                if len > 100 {
+                    points.push(buf[len - 8..len].try_into().unwrap());
+                }
+                if points.len() == SENT_BEFORE_THE_END + 8 {
+                    break;
+                }
+            }
+            backend.disconnect().unwrap();
+
+            let lit = points.iter().take_while(|p| p[4..] != [0; 4]).count();
+            assert_eq!(lit, SENT_BEFORE_THE_END, "shutdown={shutdown}");
+            let end = &points[lit - 1][..4];
+            assert_eq!(points.len(), lit + 8);
+            for dark in &points[lit..] {
+                assert_eq!(dark[4..], [0; 4]);
+                assert_eq!(&dark[..4], end, "shutdown={shutdown}");
+            }
+        }
     }
 
     #[test]

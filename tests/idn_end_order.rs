@@ -28,6 +28,9 @@ const DARK_US: u32 = 29_900;
 /// at that moment.
 const LATE: Duration = Duration::from_millis(40);
 
+/// Result code of an acknowledgment: all sessions are in use.
+const REFUSED: u8 = 0xEC;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Lit,
@@ -38,6 +41,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug)]
 struct Packet {
     kind: Kind,
+    /// Timestamp of the first point.
+    from: u32,
     us: u32,
     last: (i16, i16),
     /// All points are at the same position.
@@ -51,6 +56,8 @@ enum Answer {
     Now,
     Late(Duration),
     Never,
+    /// An acknowledgment that reports an error.
+    Refused,
 }
 
 struct Projector {
@@ -87,6 +94,7 @@ fn read_points(data: &[u8], at: Instant, on_time: bool) -> Option<Packet> {
         } else {
             Kind::Dark
         },
+        from: u32::from_be_bytes(message[4..8].try_into().unwrap()),
         us: u32::from_be_bytes([0, header[1], header[2], header[3]]),
         last,
         still: points.iter().all(|(position, _)| *position == last),
@@ -139,18 +147,20 @@ impl Projector {
                         };
                         log.lock().unwrap().push(packet);
                         if data[0] == IDNCMD_RT_CNLMSG_ACKREQ {
-                            let due = match answer(packet.kind) {
-                                Answer::Now => now,
-                                Answer::Late(delay) => now + delay,
+                            let (due, result) = match answer(packet.kind) {
+                                Answer::Now => (now, 0),
+                                Answer::Late(delay) => (now + delay, 0),
                                 Answer::Never => continue,
+                                Answer::Refused => (now, REFUSED),
                             };
                             let mut reply = vec![IDNCMD_RT_ACKNOWLEDGE, data[1], data[2], data[3]];
-                            reply.extend([12, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0]);
+                            reply.extend([12, result, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0]);
                             answers.push((due, from, reply));
                         }
                     }
                     IDNCMD_RT_CNLMSG_CLOSE => log.lock().unwrap().push(Packet {
                         kind: Kind::Closed,
+                        from: 0,
                         us: 0,
                         last: (0, 0),
                         still: true,
@@ -271,24 +281,62 @@ fn new_output_after_a_stop_follows_dark_points() {
     assert!(dark_us(&packets) >= DARK_US, "{}", brief(&packets));
 }
 
-/// The first chunk of a session leaves as two datagrams. Its acknowledgment is
-/// lost, and the second datagram may or may not have been sent.
-#[test]
-fn dark_points_stay_where_the_last_sent_light_was() {
-    let projector = Projector::new(answer_lit(|| Answer::Never));
-    let mut backend = projector.connect();
-    write(&mut backend, &sweep(179, 0.0));
-    projector.wait_for(|p| count(p, Kind::Lit) > 0);
-    thread::sleep(Duration::from_millis(150));
-    backend.disconnect().unwrap();
-    let packets = projector.wait_for(|p| count(p, Kind::Closed) > 0);
-    let lit = packets.iter().rfind(|p| p.kind == Kind::Lit).unwrap();
-    let dark: Vec<_> = packets.iter().filter(|p| p.kind == Kind::Dark).collect();
-    assert!(!dark.is_empty());
-    for packet in dark {
-        assert!(packet.still);
-        assert_eq!(packet.last, lit.last);
+fn assert_times_go_forward(packets: &[Packet], context: &str) {
+    for pair in packets.windows(2) {
+        let (before, after) = (&pair[0], &pair[1]);
+        assert!(
+            after.from >= before.from + before.us,
+            "{context}: {:?} at {} us after {:?} until {} us",
+            after.kind,
+            after.from,
+            before.kind,
+            before.from + before.us
+        );
     }
+}
+
+/// 3,000 points at 15,000 per second take 200 ms, but leave at once. The end
+/// comes while the projector still has most of them to draw.
+#[test]
+fn dark_points_come_after_light_that_was_sent_ahead() {
+    for disconnect in [false, true] {
+        let projector = Projector::new(|_| Answer::Now);
+        let mut backend = projector.connect();
+        let written = backend.try_write_points(15_000, &sweep(3_000, 0.0));
+        assert_eq!(written.unwrap(), WriteOutcome::Written);
+        projector.wait_for(|p| p.iter().map(|p| p.us).sum::<u32>() >= 199_000);
+        thread::sleep(Duration::from_millis(80));
+        if disconnect {
+            backend.disconnect().unwrap();
+        } else {
+            backend.stop().unwrap();
+        }
+        let packets = projector.wait_for(|p| dark_us(p) >= DARK_US);
+        let points: Vec<_> = packets
+            .into_iter()
+            .filter(|p| p.kind != Kind::Closed)
+            .collect();
+        assert_times_go_forward(&points, &format!("disconnect={disconnect}"));
+    }
+}
+
+/// A projector that refuses the points has answered: there is nothing to wait
+/// for.
+#[test]
+fn a_refusal_counts_as_a_missed_answer_at_once() {
+    let mut fastest = Duration::MAX;
+    for _ in 0..5 {
+        let projector = Projector::new(|_| Answer::Refused);
+        let mut backend = projector.connect();
+        let begin = Instant::now();
+        while backend.try_write_points(PPS, &sweep(20, 0.0)).is_ok() {
+            assert!(begin.elapsed() < Duration::from_secs(5), "still connected");
+            thread::sleep(Duration::from_millis(1));
+        }
+        fastest = fastest.min(begin.elapsed());
+    }
+    // Four missed answers take 400 ms.
+    assert!(fastest < Duration::from_millis(200), "took {fastest:?}");
 }
 
 fn late_light(packets: &[Packet], asked: Instant) -> usize {
@@ -319,20 +367,6 @@ fn disconnect_skips_queued_light() {
     // A datagram that was being sent can be held up on a busy machine.
     assert!(late <= 1, "{late} lit packets after the disconnect");
     assert!(fastest < Duration::from_millis(250), "took {fastest:?}");
-}
-
-#[test]
-fn disconnect_does_not_finish_a_long_chunk() {
-    let late = || Answer::Late(Duration::from_millis(90));
-    let projector = Projector::new(answer_lit(late));
-    let mut backend = projector.connect();
-    write(&mut backend, &sweep(3_000, 0.0));
-    projector.wait_for(|p| count(p, Kind::Lit) > 0);
-    let asked = Instant::now();
-    backend.disconnect().unwrap();
-    let packets = projector.wait_for(|p| count(p, Kind::Closed) > 0);
-    let late = late_light(&packets, asked);
-    assert!(late <= 1, "{late} lit packets after the disconnect");
 }
 
 struct Random(u64);
@@ -408,6 +442,7 @@ fn random_order(seed: u64) -> Option<Duration> {
     let closed = packets.iter().position(|p| p.kind == Kind::Closed);
     packets.truncate(closed.unwrap());
     let context = format!("seed {seed}: {}", brief(&packets));
+    assert_times_go_forward(&packets, &context);
 
     let mut light: Option<Packet> = None;
     let mut dark = 0;

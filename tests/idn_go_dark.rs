@@ -315,28 +315,27 @@ fn position(event: &Event) -> Option<(f32, f32)> {
     }
 }
 
-/// The dark points that stand still right before the close, and what came before
-/// them.
-fn standing_at_the_end(events: &[Event]) -> (&[Event], &[Event]) {
+/// Duration of a datagram of the dark points at the end. The session's own slices
+/// have other lengths, so these can be told apart.
+const CLOSING_US: u32 = 5_000;
+
+/// Checks that dark points of the backend itself come right before the close,
+/// and stand where the datagram before them ended. Returns that datagram.
+fn before_the_closing_points(events: &[Event]) -> Event {
     let (closed, points) = events.split_last().unwrap();
     assert_eq!(*closed, Event::Closed);
-    let end = position(points.last().unwrap());
-    let standing = points
+    let closing = points
         .iter()
         .rev()
-        .take_while(|e| matches!(e, Event::Dark { .. }) && position(e) == end)
+        .take_while(|e| matches!(e, Event::Dark { us, .. } if *us == CLOSING_US))
         .count();
-    let (before, standing) = points.split_at(points.len() - standing);
-    assert!(dark_us_at_end(standing) >= DARK_ENOUGH_US);
-    (standing, before)
-}
-
-/// The dark points stand where the light ended.
-fn assert_dark_where_the_light_was(events: &[Event]) {
-    let (standing, before) = standing_at_the_end(events);
-    if let Some(light @ Event::Lit { .. }) = before.last() {
-        assert_eq!(position(light), position(&standing[0]));
+    let (session, closing) = points.split_at(points.len() - closing);
+    assert!(dark_us_at_end(closing) >= DARK_ENOUGH_US);
+    let last = *session.last().unwrap();
+    for event in closing {
+        assert_eq!(position(event), position(&last), "the dark points jumped");
     }
+    last
 }
 
 #[test]
@@ -346,7 +345,8 @@ fn ending_a_frame_session_goes_dark_before_the_close() {
     session.control().stop().unwrap();
     session.join().unwrap();
     let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
-    assert_dark_where_the_light_was(&events);
+    let last = before_the_closing_points(&events);
+    assert!(matches!(last, Event::Lit { .. }), "{last:?}");
 }
 
 /// A disarmed session parks the mirrors with dark points of its own. The ones at
@@ -361,19 +361,24 @@ fn ending_a_disarmed_session_stays_dark_where_it_parked() {
     session.join().unwrap();
     let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
     assert_eq!(count_lit(&events[disarmed.len()..]), 0);
-    let (standing, _) = standing_at_the_end(&events);
-    assert_eq!(position(&standing[0]), position(disarmed.last().unwrap()));
+    let last = before_the_closing_points(&events);
+    assert_eq!(position(&last), position(disarmed.last().unwrap()));
 }
 
+/// The session ends as soon as light of the frame that was cut to arrives.
 #[test]
-fn ending_a_session_right_after_a_cut_goes_dark() {
+fn ending_a_session_right_after_a_cut_goes_dark_in_the_new_frame() {
     let projector = Projector::new();
     let session = playing_session(&projector);
+    // The wire format turns the picture over.
+    let in_new_frame = |e: &Event| matches!(e, Event::Lit { y, .. } if (y + 0.5).abs() < 0.001);
     session.cut_to(line(0.5));
+    projector.wait_for(|e| e.iter().any(in_new_frame));
     session.control().stop().unwrap();
     session.join().unwrap();
     let events = projector.wait_for(|e| e.last() == Some(&Event::Closed));
-    assert_dark_where_the_light_was(&events);
+    let last = before_the_closing_points(&events);
+    assert!(in_new_frame(&last), "{last:?}");
 }
 
 #[test]

@@ -110,7 +110,8 @@ const STARTUP_LEAD_US: u64 = 30_000;
 /// accumulator — resuming from the frozen timestamp would emit chunks stamped
 /// far in the past. When the gap since the last DATA send exceeds
 /// `max(2 * last_chunk_duration, REANCHOR_MIN_GAP_US)` the accumulator is
-/// re-anchored to the wall clock.
+/// re-anchored to the wall clock. It never moves back: if the last DATA was sent
+/// further ahead of time than the gap, the accumulator simply goes on.
 const REANCHOR_MIN_GAP_US: u64 = 50_000;
 
 /// How much of a frame [`Stream::write_wave_while`] sent.
@@ -834,7 +835,7 @@ impl Stream {
                 let gap_us = last.elapsed().as_micros() as u64;
                 let threshold = (2 * self.last_chunk_duration_us).max(REANCHOR_MIN_GAP_US);
                 if gap_us > threshold {
-                    self.timestamp_anchor_us = elapsed_us;
+                    self.timestamp_anchor_us = elapsed_us.max(self.current_timestamp_us());
                     self.points_since_anchor = 0;
                     self.anchor_pps = self.scan_speed.max(1);
                 }
@@ -2338,6 +2339,54 @@ mod tests {
             assert_eq!(write.points, size);
             assert_eq!(received(&server), expected, "{size} points");
         }
+    }
+
+    /// Start and end time of the next waiting datagram.
+    fn received_times(server: &UdpSocket) -> (u32, u32) {
+        let mut buf = [0; 2048];
+        server.recv(&mut buf).unwrap();
+        let (_, message) = read_headers(&buf);
+        let config = if message.content_id & IDNFLG_CONTENTID_CONFIG_LSTFRG != 0 {
+            4 + 4 * buf[12] as usize
+        } else {
+            0
+        };
+        let duration = &buf[12 + config..16 + config];
+        let duration = u32::from_be_bytes([0, duration[1], duration[2], duration[3]]);
+        (message.timestamp, message.timestamp + duration)
+    }
+
+    /// Light can be sent ahead of time. After a gap that is shorter than that,
+    /// the clock is still behind the last timestamp.
+    #[test]
+    fn timestamps_do_not_go_back_after_a_gap() {
+        let (mut stream, server) = connected_stream();
+        stream.set_scan_speed(1_000);
+        stream.write_frame(&numbered(150)).unwrap();
+        let (_, end) = received_times(&server);
+        std::thread::sleep(Duration::from_millis(60));
+        // Another gap than two chunks: this one counts as short.
+        stream.last_chunk_duration_us = 0;
+        stream.write_frame(&numbered(20)).unwrap();
+        let (start, _) = received_times(&server);
+        assert_eq!(start, end);
+    }
+
+    #[test]
+    fn timestamps_follow_the_clock_after_a_gap() {
+        let (mut stream, server) = connected_stream();
+        stream.write_frame(&numbered(100)).unwrap();
+        let (_, end) = received_times(&server);
+        std::thread::sleep(Duration::from_millis(60));
+        let before = stream.connect_time.elapsed().as_micros() as u32;
+        stream.write_frame(&numbered(100)).unwrap();
+        let after = stream.connect_time.elapsed().as_micros() as u32;
+        let (start, _) = received_times(&server);
+        assert!(start > end);
+        assert!(
+            (before..=after).contains(&start),
+            "{before} {start} {after}"
+        );
     }
 
     #[test]
