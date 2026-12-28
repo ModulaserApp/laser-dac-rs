@@ -93,6 +93,14 @@ impl OutputModelAdapter for UdpTimedAdapter {
         }
         let now = Instant::now();
         self.note_wake(started, self.next_send, now);
+        // pps may have changed during the sleep — re-read from control. A slice
+        // that was refused still goes out at the rate it was made for, because
+        // its dark points are a time. The packet after it is due when the one
+        // sent now has played, whichever of the two that is.
+        if !self.has_retain {
+            self.recompute_chunk(ctx.control.pps());
+        }
+        let pps = self.chunk_pps;
         self.next_send += self.chunk_duration;
         // Bounded catch-up: after a stall (long sleep, backpressure) `next_send`
         // may be far behind `now`. Rather than hard-clamping to `now` — which
@@ -105,14 +113,6 @@ impl OutputModelAdapter for UdpTimedAdapter {
         if self.next_send < min_next {
             self.next_send = min_next;
         }
-
-        // pps may have changed during the sleep — re-read from control. A slice
-        // that was refused still goes out at the rate it was made for, because
-        // its dark points are a time.
-        if !self.has_retain {
-            self.recompute_chunk(ctx.control.pps());
-        }
-        let pps = self.chunk_pps;
 
         // The adapter/source pairing is validated once at construction
         // (`for_backend`); this guard keeps any future wiring mistake a
@@ -193,6 +193,7 @@ impl OutputModelAdapter for UdpTimedAdapter {
 mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use crate::backend::{BackendKind, DacBackend, FifoBackend, WriteOutcome};
     use crate::buffer_estimate::{BufferEstimator, SoftwareDecayEstimator};
@@ -364,6 +365,63 @@ mod tests {
         let writes_v = writes.lock().unwrap();
         assert_eq!(writes_v.len(), 1);
         assert_eq!(writes_v[0].len(), expected_initial_chunk);
+    }
+
+    /// Packets of one point that last half a second or a whole one, so that a
+    /// slow machine is never late enough for the catch-up to move a deadline.
+    #[test]
+    fn the_next_packet_is_due_when_the_one_sent_now_has_played() {
+        for (old, new) in [(1, 2), (2, 1)] {
+            let mut pipeline = SlicePipeline::new(
+                PresentationEngine::new(Box::new(|_, _, _| TransitionPlan::Transition(Vec::new()))),
+                Duration::ZERO,
+                None,
+                IdlePolicy::Blank,
+                0,
+            );
+            let mut backend = BackendKind::Fifo(Box::new(FakeFifo {
+                caps: DacCapabilities {
+                    pps_min: 1,
+                    pps_max: 100_000,
+                    max_points_per_chunk: 179,
+                    output_model: OutputModel::UdpTimed,
+                },
+                next_outcomes: Arc::new(Mutex::new(vec![
+                    WriteOutcome::Written,
+                    WriteOutcome::WouldBlock,
+                ])),
+                writes: Arc::default(),
+                estimator: SoftwareDecayEstimator::new(),
+            }));
+            let mut adapter = UdpTimedAdapter::new(&backend);
+            let (tx, rx) = mpsc::channel::<ControlMsg>();
+            let control = SessionControl::new(tx, Duration::ZERO, old);
+            let mut due_after = |pps: u32| {
+                control.set_pps(pps).unwrap();
+                let sent = Instant::now();
+                adapter.next_send = sent;
+                adapter.step(&mut LoopCtx {
+                    backend: &mut backend,
+                    source: ContentSourceKind::Fifo(&mut pipeline),
+                    control: &control,
+                    control_rx: &rx,
+                    metrics: &FrameSessionMetrics::new(true),
+                    shutter_open: &mut ShutterState::Closed,
+                    error_sink: &mut |_| {},
+                    target_buffer: Duration::from_millis(20),
+                    pps,
+                    is_armed: true,
+                    clock: &SystemClock,
+                });
+                adapter.next_send - sent
+            };
+            let one_point_at = |pps| Duration::from_secs(1) / pps;
+            let first = due_after(old);
+            assert_eq!(due_after(old), one_point_at(old), "refused");
+            assert_eq!(due_after(new), one_point_at(old), "the same one again");
+            assert_eq!(due_after(new), one_point_at(new), "the first new one");
+            assert_eq!(first, one_point_at(old), "the very first");
+        }
     }
 
     /// Regression for the clamped-regime pps change: when the chunk size stays
