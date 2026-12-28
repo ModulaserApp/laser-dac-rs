@@ -2008,6 +2008,8 @@ struct RetryFrameSwapTestBackend {
     caps: crate::device::DacCapabilities,
     shutter_open: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    /// How often the device was found not ready.
+    not_ready: Arc<AtomicUsize>,
     block_next_writes: Arc<AtomicUsize>,
     writes: Arc<Mutex<Vec<Vec<LaserPoint>>>>,
 }
@@ -2024,6 +2026,7 @@ impl RetryFrameSwapTestBackend {
             },
             shutter_open: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(true)),
+            not_ready: Arc::default(),
             block_next_writes: Arc::new(AtomicUsize::new(0)),
             writes: Arc::new(Mutex::new(Vec::new())),
         }
@@ -2062,7 +2065,10 @@ impl FrameSwapBackend for RetryFrameSwapTestBackend {
         self.caps.max_points_per_chunk
     }
     fn is_ready_for_frame(&mut self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+        let ready = self.ready.load(Ordering::SeqCst);
+        self.not_ready
+            .fetch_add(usize::from(!ready), Ordering::SeqCst);
+        ready
     }
     fn write_frame(
         &mut self,
@@ -2070,13 +2076,19 @@ impl FrameSwapBackend for RetryFrameSwapTestBackend {
         points: &[LaserPoint],
     ) -> DacResult<crate::backend::WriteOutcome> {
         self.writes.lock().unwrap().push(points.to_vec());
-        let remaining = self.block_next_writes.load(Ordering::SeqCst);
-        if remaining > 0 {
-            self.block_next_writes
-                .store(remaining - 1, Ordering::SeqCst);
-            return Ok(crate::backend::WriteOutcome::WouldBlock);
-        }
-        Ok(crate::backend::WriteOutcome::Written)
+        // A test can end the refusals at any moment. Then the count has changed,
+        // and the old one must not be written back.
+        let left = self.block_next_writes.load(Ordering::SeqCst);
+        let refuses = left > 0
+            && self
+                .block_next_writes
+                .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        Ok(if refuses {
+            crate::backend::WriteOutcome::WouldBlock
+        } else {
+            crate::backend::WriteOutcome::Written
+        })
     }
 }
 
@@ -2643,6 +2655,7 @@ fn test_frame_session_frame_swap_inflight_frame_stays_sticky_until_accepted() {
     let writes = backend.writes.clone();
     let ready = backend.ready.clone();
     let block_next_writes = backend.block_next_writes.clone();
+    let not_ready = backend.not_ready.clone();
     let backend_kind = BackendKind::FrameSwap(Box::new(backend));
 
     let config = FrameSessionConfig::new(30_000)
@@ -2655,26 +2668,35 @@ fn test_frame_session_frame_swap_inflight_frame_stays_sticky_until_accepted() {
     session.send_frame(Frame::new(vec![make_point(1.0, 0.0)]));
     wait_for_writes(&writes, 1, std::time::Duration::from_millis(200));
 
+    // Not ready once, so no write is under way any more.
     ready.store(false, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    let polls = not_ready.load(Ordering::SeqCst);
+    while not_ready.load(Ordering::SeqCst) == polls {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let before = writes.lock().unwrap().len();
-    block_next_writes.store(3, Ordering::SeqCst);
+    // Refused until frame C is handed over, however long that takes.
+    block_next_writes.store(usize::MAX, Ordering::SeqCst);
     session.send_frame(Frame::new(vec![make_point(5.0, 0.0)]));
     ready.store(true, Ordering::SeqCst);
-    wait_for_writes(&writes, before + 1, std::time::Duration::from_millis(200));
+    wait_for_writes(&writes, before + 2, std::time::Duration::from_secs(10));
     session.send_frame(Frame::new(vec![make_point(9.0, 0.0)]));
-    wait_for_writes(&writes, before + 5, std::time::Duration::from_millis(300));
+    let refused = writes.lock().unwrap().len();
+    block_next_writes.store(0, Ordering::SeqCst);
+    wait_for_writes(&writes, refused + 3, std::time::Duration::from_secs(10));
 
     let writes = writes.lock().unwrap();
-    for attempt in &writes[before..before + 4] {
-        assert!(
-            is_encoded_frame_swap_transition(attempt, 1.0, 5.0),
-            "expected sticky A→B frame, got {:?}",
-            attempt
-        );
-    }
-
-    let next = &writes[before + 4];
+    let is_a_to_b = |write: &[LaserPoint]| is_encoded_frame_swap_transition(write, 1.0, 5.0);
+    let attempts = writes[before..]
+        .iter()
+        .take_while(|write| is_a_to_b(write))
+        .count();
+    assert!(
+        attempts >= 2,
+        "expected sticky A→B frame, got {:?}",
+        &writes[before..]
+    );
+    let next = &writes[before + attempts];
     assert!(
         is_encoded_frame_swap_transition(next, 5.0, 9.0),
         "expected B→C after A→B was accepted, got {:?}",
