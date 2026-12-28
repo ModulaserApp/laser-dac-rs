@@ -223,7 +223,9 @@ impl SessionControl {
 
     /// Set the points per second rate.
     ///
-    /// Takes effect within one chunk period. No session restart is required.
+    /// Takes effect with the next chunk that is made, normally within one chunk
+    /// period. One that the device refused is still sent at the rate it was made
+    /// for. No session restart is required.
     /// The update is rejected when it falls outside the connected backend's
     /// current capability range.
     pub fn set_pps(&self, pps: u32) -> Result<()> {

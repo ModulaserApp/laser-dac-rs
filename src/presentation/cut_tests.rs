@@ -905,8 +905,8 @@ fn a_frame_sent_right_after_a_cut_still_cuts() {
 /// Points as they were written, each time with their rate.
 type Writes = Arc<Mutex<Vec<(u32, Vec<LaserPoint>)>>>;
 
-/// A network DAC that refuses the first write, during which the application
-/// uses the control handle. The test takes the place of the driver.
+/// A DAC that refuses the first write, during which the application uses the
+/// control handle. The test takes the place of the driver.
 struct RefusedOnce {
     backend: BackendKind,
     adapter: Box<dyn OutputModelAdapter>,
@@ -947,8 +947,8 @@ impl DacBackend for RefusingDevice {
     }
 }
 
-impl FifoBackend for RefusingDevice {
-    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+impl RefusingDevice {
+    fn write(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
         self.writes.lock().unwrap().push((pps, points.to_vec()));
         Ok(match self.meanwhile.take() {
             Some(meanwhile) => {
@@ -958,13 +958,31 @@ impl FifoBackend for RefusingDevice {
             None => WriteOutcome::Written,
         })
     }
+}
+
+impl FrameSwapBackend for RefusingDevice {
+    fn frame_capacity(&self) -> usize {
+        self.device.frame_capacity()
+    }
+    fn is_ready_for_frame(&mut self) -> bool {
+        true
+    }
+    fn write_frame(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        self.write(pps, points)
+    }
+}
+
+impl FifoBackend for RefusingDevice {
+    fn try_write_points(&mut self, pps: u32, points: &[LaserPoint]) -> DacResult<WriteOutcome> {
+        self.write(pps, points)
+    }
     fn estimator(&self) -> &dyn BufferEstimator {
         self.device.estimator()
     }
 }
 
 impl RefusedOnce {
-    fn new(is_armed: bool, meanwhile: fn(&SessionControl)) -> Self {
+    fn new(model: OutputModel, is_armed: bool, meanwhile: fn(&SessionControl)) -> Self {
         let (control_tx, control_rx) = mpsc::channel();
         let control = SessionControl::new(control_tx, Duration::ZERO, 30_000);
         if is_armed {
@@ -975,7 +993,7 @@ impl RefusedOnce {
         let handle = control.clone();
         let device = RefusingDevice {
             device: Device {
-                caps: caps(OutputModel::NetworkFifo),
+                caps: caps(model.clone()),
                 estimator: SoftwareDecayEstimator::new(),
                 stops: Stops {
                     reached: mpsc::channel().0,
@@ -985,12 +1003,17 @@ impl RefusedOnce {
             meanwhile: Some(Box::new(move || meanwhile(&handle))),
             writes: Arc::clone(&writes),
         };
-        let backend = BackendKind::fifo(Box::new(device)).unwrap();
+        let is_frame = model == OutputModel::UsbFrameSwap;
+        let backend = if is_frame {
+            BackendKind::frame_swap(Box::new(device)).unwrap()
+        } else {
+            BackendKind::fifo(Box::new(device)).unwrap()
+        };
         // The delay and the filter both hold light back from slice to slice.
         let mut pipeline = pipeline(holding_travel(), Duration::from_micros(300), true);
         pipeline.set_pending(long_red_frame());
         Self {
-            adapter: for_backend(&backend, false).unwrap(),
+            adapter: for_backend(&backend, is_frame).unwrap(),
             backend,
             pipeline,
             control,
@@ -1001,9 +1024,15 @@ impl RefusedOnce {
 
     /// One step with the rate and the arming the driver has just read.
     fn step(&mut self, pps: u32, is_armed: bool) {
+        self.control.set_pps(pps).unwrap();
+        let source = if self.backend.is_frame_swap() {
+            ContentSourceKind::Frame(&mut self.pipeline)
+        } else {
+            ContentSourceKind::Fifo(&mut self.pipeline)
+        };
         let mut context = LoopCtx {
             backend: &mut self.backend,
-            source: ContentSourceKind::Fifo(&mut self.pipeline),
+            source,
             control: &self.control,
             control_rx: &self.control_rx,
             metrics: &FrameSessionMetrics::new(true),
@@ -1022,7 +1051,9 @@ impl RefusedOnce {
 /// that. A disarm can fall in between.
 #[test]
 fn a_refused_slice_does_not_go_out_lit_once_the_session_is_disarmed() {
-    let mut dac = RefusedOnce::new(true, |control| control.arm().unwrap());
+    let mut dac = RefusedOnce::new(OutputModel::NetworkFifo, true, |control| {
+        control.arm().unwrap()
+    });
     dac.step(30_000, true);
     dac.control.disarm().unwrap();
     dac.step(30_000, false);
@@ -1032,17 +1063,28 @@ fn a_refused_slice_does_not_go_out_lit_once_the_session_is_disarmed() {
     assert!(writes[1].1.iter().all(is_dark));
 }
 
-/// A slice of half a millisecond of darkness must not become a tenth of that,
-/// nor a lit one thirty times as long.
+/// Dark points are a time: at a higher rate it gets too short. Lit ones stay on
+/// for too long at a lower one.
 #[test]
 fn a_refused_slice_keeps_the_rate_it_was_made_for() {
-    let mut dac = RefusedOnce::new(true, |control| control.arm().unwrap());
-    dac.step(30_000, true);
-    dac.step(1_000, true);
-    dac.step(1_000, true);
-    let writes = dac.writes.lock().unwrap();
-    assert_eq!(writes[1], writes[0]);
-    assert_eq!(writes[2].0, 1_000, "the new rate from the next one on");
+    for model in MODELS {
+        for new_rate in [5_000, 100_000] {
+            // Only a network DAC waits for the write to be taken. An `arm()`
+            // ends that wait.
+            let meanwhile: fn(&SessionControl) = match model {
+                OutputModel::NetworkFifo => |control| control.arm().unwrap(),
+                _ => |_| {},
+            };
+            let mut dac = RefusedOnce::new(model.clone(), true, meanwhile);
+            dac.step(30_000, true);
+            dac.step(new_rate, true);
+            dac.step(new_rate, true);
+            let writes = dac.writes.lock().unwrap();
+            assert_eq!(writes[0].0, 30_000);
+            assert!(writes[1] == writes[0], "{model:?} at {}", writes[1].0);
+            assert_eq!(writes[2].0, new_rate, "{model:?}: the next one");
+        }
+    }
 }
 
 /// The driver resets the color delay on a disarm. A slice can be made before
@@ -1076,7 +1118,9 @@ fn a_slice_for_a_disarmed_session_is_dark_after_the_delay_and_the_filter() {
 /// Nothing depends on a slice that was made while disarmed.
 #[test]
 fn a_repeated_disarm_makes_a_new_slice_as_it_always_did() {
-    let mut dac = RefusedOnce::new(false, |control| control.disarm().unwrap());
+    let mut dac = RefusedOnce::new(OutputModel::NetworkFifo, false, |control| {
+        control.disarm().unwrap()
+    });
     dac.step(30_000, false);
     dac.step(1_000, false);
     let writes = dac.writes.lock().unwrap();

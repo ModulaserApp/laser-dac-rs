@@ -45,6 +45,9 @@ const TRACKED_FRAMES: usize = 3;
 
 pub(crate) struct UsbFrameSwapAdapter {
     write_pending: bool,
+    /// Rate the pending frame was made for. It goes out at this one, because its
+    /// dark points are a time.
+    pending_pps: u32,
     /// Consecutive transient write errors on the current cached frame.
     transient_retries: u32,
     /// Play time of the last [`TRACKED_FRAMES`] frames written, newest last.
@@ -61,6 +64,7 @@ impl UsbFrameSwapAdapter {
     pub fn new(_backend: &BackendKind) -> Self {
         Self {
             write_pending: false,
+            pending_pps: 0,
             transient_retries: 0,
             recent_play: [None; TRACKED_FRAMES],
             waiting_since: None,
@@ -172,7 +176,9 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
                 return StepOutcome::Continue;
             }
             self.write_pending = true;
+            self.pending_pps = ctx.pps;
         }
+        let pps = self.pending_pps;
 
         // Making the slice, or waiting for the device, took time in which a cut
         // can have been requested. Past this point the write is under way.
@@ -180,10 +186,7 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
             source.blank_cached();
         }
         let (n, outcome) = match source.cached_slice() {
-            Some(slice) => (
-                slice.len(),
-                ctx.backend.write_frame_after_ready(ctx.pps, slice),
-            ),
+            Some(slice) => (slice.len(), ctx.backend.write_frame_after_ready(pps, slice)),
             None => {
                 self.write_pending = false;
                 return StepOutcome::Continue;
@@ -203,11 +206,11 @@ impl OutputModelAdapter for UsbFrameSwapAdapter {
                 self.transient_retries = 0;
                 self.recent_play.rotate_left(1);
                 self.recent_play[TRACKED_FRAMES - 1] =
-                    Some(frame_play_time(n, ctx.pps, ctx.backend.caps()));
+                    Some(frame_play_time(n, pps, ctx.backend.caps()));
                 // The stall clock restarts at each accepted frame.
                 self.waiting_since = Some(ctx.clock.now());
-                if ctx.pps > 0 && n > 0 {
-                    post_write_frame_secs = Some(n as f64 / ctx.pps as f64);
+                if pps > 0 && n > 0 {
+                    post_write_frame_secs = Some(n as f64 / pps as f64);
                 }
             }
             Ok(WriteOutcome::WouldBlock) => {
